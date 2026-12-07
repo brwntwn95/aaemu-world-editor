@@ -1,0 +1,3114 @@
+diff --git a/AAEmu.Game/AAEmu.Game.csproj b/AAEmu.Game/AAEmu.Game.csproj
+index 81bbfd2..80fd161 100644
+--- a/AAEmu.Game/AAEmu.Game.csproj
++++ b/AAEmu.Game/AAEmu.Game.csproj
+@@ -100,4 +100,9 @@
+     <PackageReference Include="OSVersionExt.NetStd" />
+   </ItemGroup>
+  
++  <ItemGroup>
++    <EmbeddedResource Include="Services\WorldEditor\index.html" LogicalName="AAEmu.Game.WorldEditor.index.html" />
++    <None Include="Services\WorldEditor\index.html" Link="WorldEditor\index.html" CopyToOutputDirectory="PreserveNewest" />
++  </ItemGroup>
++
+ </Project>
+diff --git a/AAEmu.Game/Core/Managers/UnitManagers/DoodadManager.cs b/AAEmu.Game/Core/Managers/UnitManagers/DoodadManager.cs
+index a4eedb6..9e2488a 100644
+--- a/AAEmu.Game/Core/Managers/UnitManagers/DoodadManager.cs
++++ b/AAEmu.Game/Core/Managers/UnitManagers/DoodadManager.cs
+@@ -71,6 +71,12 @@ public class DoodadManager(IObjectIdManager objectIdManager, IDoodadIdManager do
+         return Exist(id) ? _templates[id] : null;
+     }
+ 
++    /// <summary>Ids of every doodad template (used by the world editor's search).</summary>
++    public List<uint> GetAllTemplateIds()
++    {
++        return _templates?.Keys.ToList() ?? [];
++    }
++
+     public void Load()
+     {
+         if (_loaded)
+diff --git a/AAEmu.Game/Core/Managers/World/SpawnManager.cs b/AAEmu.Game/Core/Managers/World/SpawnManager.cs
+index aff1bec..0596dca 100644
+--- a/AAEmu.Game/Core/Managers/World/SpawnManager.cs
++++ b/AAEmu.Game/Core/Managers/World/SpawnManager.cs
+@@ -361,6 +361,11 @@ public class SpawnManager(WorldInstance parentWorld)
+         Logger.Debug($"Loading Doodad spawn data for {World} ...");
+         _ = LoadDoodadSpawns(worldPath);
+ 
++        // World editor changes (moved/removed/added spawn points), kept in their own file so the spawn files above
++        // are never rewritten. Applied before anything spawns.
++        if (World.Template.Id == WorldManager.DefaultWorldTemplateId)
++            AAEmu.Game.Services.WorldEditor.WorldEditorStore.ApplySaved(this, World);
++
+         // Load Transfers
+         Logger.Debug($"Loading Transfer spawn data for {World} ...");
+         _ = LoadTransferSpawns(worldPath);
+@@ -1412,6 +1417,44 @@ public class SpawnManager(WorldInstance parentWorld)
+         return DoodadSpawners.Values.Where(ds => chestTemplateIds.Contains(ds.RespawnDoodadTemplateId) || chestTemplateIds.Contains(ds.UnitId)).ToList();
+     }
+ 
++    /// <summary>
++    /// Adds one doodad spawn point (from the world editor). It doesn't spawn the doodad: at startup SpawnAll does,
++    /// later the caller does.
++    /// </summary>
++    public void AddDoodadSpawner(DoodadSpawner spawner)
++    {
++        spawner.ParentWorld = World;
++        spawner.Position.WorldId = World.Id;
++        spawner.Position.ZoneId = WorldManager.Instance.GetZoneId(World.Template, spawner.Position.X, spawner.Position.Y);
++        lock (NpcSpawners) // the lock AddNpcSpawner uses for _nextId
++        {
++            spawner.Id = _nextId++;
++            lock (DoodadSpawners)
++                DoodadSpawners.TryAdd(spawner.Id, spawner);
++        }
++    }
++
++    /// <summary>
++    /// Snapshot of all doodad spawners (used by the world editor). The dictionary only changes while spawns load
++    /// and when the world editor adds one (under this lock), so a copy taken at the wrong moment is simply retried.
++    /// </summary>
++    public List<DoodadSpawner> GetAllDoodadSpawners()
++    {
++        for (var attempt = 0; attempt < 3; attempt++)
++        {
++            try
++            {
++                lock (DoodadSpawners)
++                    return DoodadSpawners.Values.ToList();
++            }
++            catch (InvalidOperationException)
++            {
++                Thread.Sleep(20);
++            }
++        }
++        return [];
++    }
++
+     public void DeleteAllSpawners()
+     {
+         // First remove all owned spawns and disable the spawner
+diff --git a/AAEmu.Game/Models/Game/Configurations.cs b/AAEmu.Game/Models/Game/Configurations.cs
+index 99c70aa..4e5f6ff 100644
+--- a/AAEmu.Game/Models/Game/Configurations.cs
++++ b/AAEmu.Game/Models/Game/Configurations.cs
+@@ -50,6 +50,14 @@ public class WorldConfig
+     public double PvpHonorRate { get; set; } = 1.0;
+ 
+     /// <summary>
++    /// <summary>
++    /// 3D world editor in the browser (http://127.0.0.1:port). Only this PC can open it: it is bound to 127.0.0.1.
++    /// </summary>
++    public bool WorldEditorEnabled { get; set; } = true;
++
++    /// <summary>Port of the world editor page (this PC only).</summary>
++    public int WorldEditorPort { get; set; } = 1290;
++
+     /// Server-side Vocation Badge multiplier (on top of buffs)
+     /// </summary>
+     public double VocationRate { get; set; } = 1.0;
+diff --git a/AAEmu.Game/Models/Game/DoodadObj/DoodadSpawner.cs b/AAEmu.Game/Models/Game/DoodadObj/DoodadSpawner.cs
+index 9e3ed2f..4813b99 100644
+--- a/AAEmu.Game/Models/Game/DoodadObj/DoodadSpawner.cs
++++ b/AAEmu.Game/Models/Game/DoodadObj/DoodadSpawner.cs
+@@ -115,6 +115,10 @@ public class DoodadSpawner : Spawner<Doodad>
+         {
+             doodad.SetScale(Scale);
+         }
++        if (EditorScale > 0)
++        {
++            doodad.SetScale(EditorScale); // size set in the world editor
++        }
+ 
+         if (doodad.Transform == null)
+         {
+@@ -134,6 +138,9 @@ public class DoodadSpawner : Spawner<Doodad>
+     /// <returns></returns>
+     public override Doodad Spawn(uint objId)
+     {
++        if (EditorRemoved)
++            return null; // removed in the world editor (also stops queued respawns)
++
+         // TODO: clean up each doodad using the same call
+         Permanent = true; // Doodad not on the schedule.
+         _spawned = [];
+@@ -160,6 +167,10 @@ public class DoodadSpawner : Spawner<Doodad>
+         {
+             doodad.SetScale(Scale);
+         }
++        if (EditorScale > 0)
++        {
++            doodad.SetScale(EditorScale); // size set in the world editor
++        }
+ 
+         if (doodad.Transform == null)
+         {
+diff --git a/AAEmu.Game/Models/Game/NPChar/Npc.cs b/AAEmu.Game/Models/Game/NPChar/Npc.cs
+index 557169e..a9f4213 100644
+--- a/AAEmu.Game/Models/Game/NPChar/Npc.cs
++++ b/AAEmu.Game/Models/Game/NPChar/Npc.cs
+@@ -62,7 +62,7 @@ public partial class Npc : Unit
+         }
+     }
+ 
+-    public override float Scale => Template.Scale;
++    public override float Scale => Spawner is { EditorScale: > 0 } ? Template.Scale * Spawner.EditorScale : Template.Scale;
+ 
+     public override byte RaceGender => (byte)(16 * Template.Gender + Template.Race);
+ 
+diff --git a/AAEmu.Game/Models/Game/NPChar/NpcSpawner.cs b/AAEmu.Game/Models/Game/NPChar/NpcSpawner.cs
+index cea9364..db062c5 100644
+--- a/AAEmu.Game/Models/Game/NPChar/NpcSpawner.cs
++++ b/AAEmu.Game/Models/Game/NPChar/NpcSpawner.cs
+@@ -106,6 +106,14 @@ public class NpcSpawner : Spawner<Npc>
+         {
+             lock (_spawnLock)
+             {
++                // Removed in the world editor: keep it empty until the editor restores it
++                if (EditorRemoved)
++                {
++                    if (CurrentSpawnCount > 0)
++                        DespawnNpcsNow();
++                    return;
++                }
++
+                 var didAction = false;
+ 
+                 if (CanDespawnNpcs())
+@@ -1021,6 +1029,9 @@ public class NpcSpawner : Spawner<Npc>
+     /// </summary>
+     public void DoSpawn()
+     {
++        if (EditorRemoved)
++            return; // removed in the world editor
++
+         // Check if template exists
+         if (Template == null)
+         {
+diff --git a/AAEmu.Game/Models/Game/NPChar/NpcSpawnerNpc.cs b/AAEmu.Game/Models/Game/NPChar/NpcSpawnerNpc.cs
+index 04349d3..9edf22c 100644
+--- a/AAEmu.Game/Models/Game/NPChar/NpcSpawnerNpc.cs
++++ b/AAEmu.Game/Models/Game/NPChar/NpcSpawnerNpc.cs
+@@ -171,7 +171,9 @@ public class NpcSpawnerNpc : Spawner<Npc>
+             }
+             npc.Ai.GoToSpawn();
+         }
+-        npc.Spawner.RespawnTime = (int)Random.Shared.Next(npc.Spawner.Template.SpawnDelayMin, npc.Spawner.Template.SpawnDelayMax);
++        npc.Spawner.RespawnTime = npc.Spawner.EditorRespawnSeconds > 0
++            ? npc.Spawner.EditorRespawnSeconds // set in the world editor
++            : (int)Random.Shared.Next(npc.Spawner.Template.SpawnDelayMin, npc.Spawner.Template.SpawnDelayMax);
+         npc.Spawn();
+         if (!deferGrounding)
+             NpcFootingRules.TryBindUnseenFloor(npc);
+diff --git a/AAEmu.Game/Models/Game/World/Spawner.cs b/AAEmu.Game/Models/Game/World/Spawner.cs
+index 109f3ed..82cfa72 100644
+--- a/AAEmu.Game/Models/Game/World/Spawner.cs
++++ b/AAEmu.Game/Models/Game/World/Spawner.cs
+@@ -23,6 +23,27 @@ public class Spawner<T> where T : GameObject
+     public int RespawnTime { get; set; } = 15;
+     public int DespawnTime { get; set; } = 20;
+ 
++    /// <summary>
++    /// Removed in the world editor: the spawn point stops spawning (and its live objects are taken out) until the
++    /// editor restores it. Only lives in memory; never read from or written to the spawn files.
++    /// </summary>
++    [Newtonsoft.Json.JsonIgnore]
++    public bool EditorRemoved { get; set; }
++
++    /// <summary>
++    /// Respawn time set in the world editor, in seconds (0 = the game's own time). Comes from the editor's own save
++    /// file, never from the spawn files.
++    /// </summary>
++    [Newtonsoft.Json.JsonIgnore]
++    public int EditorRespawnSeconds { get; set; }
++
++    /// <summary>
++    /// Size set in the world editor (0 = normal). NPCs: times the template's own scale. Objects: the object's scale.
++    /// Comes from the editor's own save file, never from the spawn files.
++    /// </summary>
++    [Newtonsoft.Json.JsonIgnore]
++    public float EditorScale { get; set; }
++
+     public virtual T Spawn(uint objId)
+     {
+         return null;
+diff --git a/AAEmu.Game/Program.cs b/AAEmu.Game/Program.cs
+index 5c987a8..687bb2a 100644
+--- a/AAEmu.Game/Program.cs
++++ b/AAEmu.Game/Program.cs
+@@ -109,6 +109,7 @@ public static class Program
+                 // -- Hosted services --
+                 services.AddSingleton<IHostedService, GameService>();
+                 services.AddSingleton<IHostedService, WebApiService>();
++                services.AddSingleton<IHostedService, AAEmu.Game.Services.WorldEditor.WorldEditorService>();
+                 services.AddSingleton<IHostedService, DiscordBotService>();
+ 
+                 // -- Singleton<T>-based managers (AAEmu.Game.Core.Managers) --
+diff --git a/AAEmu.Game/Services/WorldEditor/README.md b/AAEmu.Game/Services/WorldEditor/README.md
+new file mode 100644
+index 0000000..a8df30e
+--- /dev/null
++++ b/AAEmu.Game/Services/WorldEditor/README.md
+@@ -0,0 +1,52 @@
++# World editor for AAEmu 3.5
++
++A 3D world editor that runs inside the game server and opens in a browser. Fly over the real terrain,
++see every NPC and object spawn point, and move, turn, resize, remove or add spawn points. Changes show
++up in game straight away, and **Save** keeps them across restarts.
++
++## What you need
++
++- An AAEmu-3.5 server you build from source (.NET SDK, same as the server itself).
++- The game client files configured for the server, as for height maps and collision. They give the
++  terrain and the real object shapes. Without them the terrain is flat and objects are drawn as cubes.
++- A browser on the server PC with internet access: the page loads the three.js 3D library from
++  cdn.jsdelivr.net.
++
++## Setup
++
++1. Add the editor to your server source, either by merging the branch or with `git am` on the
++   patch files.
++2. Rebuild the game server (`dotnet build AAEmu.Game/AAEmu.Game.csproj -c Release`) and start it as usual.
++3. On the server PC, open **http://127.0.0.1:1290**.
++
++Settings (in your World config, both optional):
++
++- `WorldEditorEnabled` (default `true`): turn the editor off with `false`.
++- `WorldEditorPort` (default `1290`).
++
++The editor only listens on 127.0.0.1, so only the server PC can open it. Edit requests from other
++websites are refused.
++
++## Using it
++
++- Mouse and WASD to fly. Click a cube for details, **F** to fly to it.
++- **G** move arrows, **R** turn, **[** / **]** size, **Del** remove (it can be restored),
++  **Ctrl+Z / Ctrl+Y** undo and redo.
++- **Add to the world** panel: search NPCs or objects by name or id, then click the ground to place them.
++- **Save** (or Ctrl+S) writes your changes. Until you save, a restart undoes them.
++
++## Where changes go
++
++Saved edits go to `Data/Worlds/main_world/world_editor.json` in the server's output folder (next to the
++exe). The original spawn files are never changed. The previous file is backed up to
++`world_editor_backups/` on every save. The server applies the file at startup, right after the spawn
++files load, and logs "World editor: applied world_editor.json".
++
++To undo everything you saved: stop the server and delete or rename `world_editor.json`.
++
++That file lives in the build output, so copy it somewhere safe before you wipe or rebuild that folder.
++
++## Good to know
++
++- It shows spawn points, not live NPCs (most NPCs only exist while a player is nearby).
++- Several game spawners often share one spot. The editor moves and removes them together.
+diff --git a/AAEmu.Game/Services/WorldEditor/WorldEditorData.cs b/AAEmu.Game/Services/WorldEditor/WorldEditorData.cs
+new file mode 100644
+index 0000000..655fd5c
+--- /dev/null
++++ b/AAEmu.Game/Services/WorldEditor/WorldEditorData.cs
+@@ -0,0 +1,300 @@
++﻿using System.Collections.Concurrent;
++using AAEmu.Game.Core.Managers;
++using AAEmu.Game.Core.Managers.UnitManagers;
++using AAEmu.Game.Core.Managers.World;
++using AAEmu.Game.GameData;
++using AAEmu.Game.Models.Game.Faction;
++using AAEmu.Game.Models.StaticValues;
++using NLog;
++
++namespace AAEmu.Game.Services.WorldEditor;
++
++public sealed record EditorWorldInfo(string Name, int CellX, int CellY, int CellSize, int RegionSize, float OceanLevel);
++
++/// <summary>One spawn point. Kind: enemy (hostile to both races), guard (hostile to one race), friendly, doodad.</summary>
++public sealed record EditorSpawn(
++    string Type, uint Id, uint UnitId, string Name, int Level, string Kind,
++    double X, double Y, double Z, double Yaw, int RespawnSeconds, int Count, int Alive, bool Removed,
++    int RespawnOverride, string RespawnDefault, bool Added, double Scale, uint Phase);
++
++/// <summary>A template that can be placed. InWorld: how many spawn points use it already.</summary>
++public sealed record EditorTemplate(string Type, uint Id, string Name, int Level, string Kind, int InWorld, bool Placeable);
++
++public sealed record EditorPlayer(string Name, int Level, double X, double Y, double Z, double Yaw, bool IsGm);
++
++public sealed record EditorSpawns(List<EditorSpawn> Npcs, List<EditorSpawn> Doodads, int NpcTotal, int DoodadTotal);
++
++/// <summary>
++/// Read-only world data for the 3D editor: terrain heights per cell, the zone grid, spawn points
++/// (NPC and doodad spawners, which is what makes things respawn) and online players.
++/// </summary>
++public static class WorldEditorData
++{
++    private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
++    private static readonly Lock TerrainLock = new();
++    private static readonly ConcurrentDictionary<string, byte[]> TerrainCache = new();
++    private static readonly ConcurrentDictionary<uint, string> NpcKindCache = new();
++    private static readonly Lock SpawnLock = new();
++    private static (DateTime At, List<EditorSpawn> Npcs, List<EditorSpawn> Doodads) s_spawnSnapshot;
++    private static byte[] s_zoneGrid;
++    private static Dictionary<uint, string> s_zoneNames;
++
++    private static Models.Game.World.WorldTemplate MainTemplate => WorldManager.Instance.MainWorld?.Template;
++
++    public static EditorWorldInfo GetInfo()
++    {
++        var t = MainTemplate;
++        return t == null
++            ? null
++            : new EditorWorldInfo(t.Name, t.CellX, t.CellY, WorldManager.CELL_SIZE, WorldManager.REGION_SIZE, t.OceanLevel);
++    }
++
++    /// <summary>
++    /// Heights of one 1024 m cell sampled every <paramref name="step"/> metres, as little-endian float32,
++    /// row by row (y outer, x inner), (1024/step + 1)^2 values. NaN where the map has no data.
++    /// </summary>
++    public static byte[] GetTerrain(int cellX, int cellY, int step)
++    {
++        var t = MainTemplate;
++        if (t == null || cellX < 0 || cellY < 0 || cellX >= t.CellX || cellY >= t.CellY)
++            return null;
++        if (step is not (4 or 8 or 16 or 32))
++            step = 8;
++
++        return TerrainCache.GetOrAdd($"{cellX}_{cellY}_{step}", _ =>
++        {
++            var n = WorldManager.CELL_SIZE / step + 1;
++            var data = new float[n * n];
++            var baseX = cellX * WorldManager.CELL_SIZE;
++            var baseY = cellY * WorldManager.CELL_SIZE;
++            // Height maps load cells on demand; one builder at a time keeps that simple and safe
++            lock (TerrainLock)
++            {
++                for (var j = 0; j < n; j++)
++                    for (var i = 0; i < n; i++)
++                    {
++                        // Sample just inside the world edge so the last row/column still finds data
++                        var x = Math.Min(baseX + i * step, t.CellX * WorldManager.CELL_SIZE - 1);
++                        var y = Math.Min(baseY + j * step, t.CellY * WorldManager.CELL_SIZE - 1);
++                        data[j * n + i] = t.TryGetHeight(x, y, out var h) ? h : float.NaN;
++                    }
++            }
++            var bytes = new byte[data.Length * 4];
++            Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
++            return bytes;
++        });
++    }
++
++    /// <summary>Zone key of every 64 m region as little-endian uint16, row by row (y outer, x inner).</summary>
++    public static byte[] GetZoneGrid()
++    {
++        if (s_zoneGrid != null)
++            return s_zoneGrid;
++        var t = MainTemplate;
++        var grid = t?.ZoneKeyByRegions;
++        if (grid == null)
++            return [];
++        int w = grid.GetLength(0), h = grid.GetLength(1);
++        var bytes = new byte[w * h * 2];
++        for (var y = 0; y < h; y++)
++            for (var x = 0; x < w; x++)
++            {
++                var key = (ushort)Math.Min(grid[x, y], ushort.MaxValue);
++                var o = (y * w + x) * 2;
++                bytes[o] = (byte)(key & 0xFF);
++                bytes[o + 1] = (byte)(key >> 8);
++            }
++        s_zoneGrid = bytes;
++        return bytes;
++    }
++
++    /// <summary>Display name of every zone key used in the zone grid.</summary>
++    public static Dictionary<uint, string> GetZoneNames()
++    {
++        if (s_zoneNames != null)
++            return s_zoneNames;
++        var names = new Dictionary<uint, string>();
++        var grid = MainTemplate?.ZoneKeyByRegions;
++        if (grid != null)
++        {
++            foreach (var key in grid.Cast<uint>().Distinct())
++            {
++                var zone = ZoneManager.Instance.GetZoneByKey(key);
++                if (zone == null)
++                    continue;
++                var display = LocalizationManager.Instance.Get("zone_groups", "display_text", zone.GroupId, zone.Name);
++                if (string.IsNullOrWhiteSpace(display) || display.Contains("DO NOT TRANSLATE"))
++                    display = zone.Name;
++                names[key] = $"{display} ({zone.Name})";
++            }
++        }
++        s_zoneNames = names;
++        return names;
++    }
++
++    /// <summary>Spawn points within <paramref name="radius"/> metres (2D) of x,y. Snapshot refreshed every few seconds.</summary>
++    public static EditorSpawns GetSpawns(double x, double y, double radius)
++    {
++        radius = Math.Clamp(radius, 10, 1500);
++        var (npcs, doodads) = GetSnapshot();
++        var r2 = radius * radius;
++        bool Near(EditorSpawn s) => (s.X - x) * (s.X - x) + (s.Y - y) * (s.Y - y) <= r2;
++        var nearNpcs = npcs.Where(Near).ToList();
++        var nearDoodads = doodads.Where(Near).ToList();
++        return new EditorSpawns(nearNpcs, nearDoodads, npcs.Count, doodads.Count);
++    }
++
++    private static (List<EditorSpawn> Npcs, List<EditorSpawn> Doodads) GetSnapshot()
++    {
++        lock (SpawnLock)
++        {
++            if (s_spawnSnapshot.Npcs != null && (DateTime.UtcNow - s_spawnSnapshot.At).TotalSeconds < 3)
++                return (s_spawnSnapshot.Npcs, s_spawnSnapshot.Doodads);
++
++            var world = WorldManager.Instance.MainWorld;
++            var npcs = new List<EditorSpawn>();
++            var doodads = new List<EditorSpawn>();
++            if (world?.SpawnManager != null)
++            {
++                foreach (var spawner in world.SpawnManager.GetAllSpawners().Values.SelectMany(l => l))
++                {
++                    if (spawner?.Position != null)
++                        npcs.Add(DescribeNpc(spawner));
++                }
++
++                foreach (var spawner in world.SpawnManager.GetAllDoodadSpawners())
++                {
++                    if (spawner?.Position != null)
++                        doodads.Add(DescribeDoodad(spawner));
++                }
++            }
++
++            s_spawnSnapshot = (DateTime.UtcNow, npcs, doodads);
++            return (npcs, doodads);
++        }
++    }
++
++    /// <summary>Forget the cached spawn list so the next request sees an edit straight away.</summary>
++    public static void InvalidateSpawns()
++    {
++        lock (SpawnLock)
++            s_spawnSnapshot = default;
++    }
++
++    public static EditorSpawn DescribeNpc(Models.Game.NPChar.NpcSpawner spawner)
++    {
++        var p = spawner.Position;
++        var template = NpcManager.Instance.GetTemplate(spawner.UnitId);
++        var name = NpcName(spawner.UnitId);
++        var alive = 0;
++        try
++        {
++            alive = spawner.SpawnedNpcs.Values.Sum(list => list.ToArray().Count(n => n is { IsDead: false }));
++        }
++        catch (InvalidOperationException)
++        {
++            // list changed while counting; the count is only informative
++        }
++        return new EditorSpawn("npc", spawner.Id, spawner.UnitId, name, template?.Level ?? 0, NpcKind(spawner.UnitId),
++            Math.Round(p.X, 2), Math.Round(p.Y, 2), Math.Round(p.Z, 2), Math.Round(p.Yaw * 180 / Math.PI, 1),
++            spawner.RespawnTime, (int)spawner.Count, alive, spawner.EditorRemoved,
++            spawner.EditorRespawnSeconds,
++            spawner.Template == null ? "" : $"{spawner.Template.SpawnDelayMin:0}-{spawner.Template.SpawnDelayMax:0} s",
++            WorldEditorStore.IsAdded(p), spawner.EditorScale > 0 ? Math.Round(spawner.EditorScale, 2) : 1, 0);
++    }
++
++    public static EditorSpawn DescribeDoodad(Models.Game.DoodadObj.DoodadSpawner spawner)
++    {
++        var p = spawner.Position;
++        var name = DoodadName(spawner.UnitId);
++        return new EditorSpawn("doodad", spawner.Id, spawner.UnitId, name, 0, "doodad",
++            Math.Round(p.X, 2), Math.Round(p.Y, 2), Math.Round(p.Z, 2), Math.Round(p.Yaw * 180 / Math.PI, 1),
++            spawner.RespawnTime, (int)spawner.Count, spawner.Last is { ObjId: not 0 } ? 1 : 0, spawner.EditorRemoved,
++            0, "set by the object's game data",
++            WorldEditorStore.IsAdded(p), Math.Round(spawner.EditorScale > 0 ? spawner.EditorScale : spawner.Scale > 0 ? spawner.Scale : 1, 2),
++            spawner.Last is { ObjId: not 0 } live ? live.FuncGroupId : 0);
++    }
++
++    public static string NpcName(uint id) =>
++        LocalizationManager.Instance.Get("npcs", "name", id, NpcManager.Instance.GetTemplate(id)?.Name ?? $"NPC {id}");
++
++    public static string DoodadName(uint id) =>
++        LocalizationManager.Instance.Get("doodad_almighties", "name", id, $"Doodad {id}");
++
++    private static List<(uint Id, string Name, int Level)> s_npcTemplates;
++    private static List<(uint Id, string Name, int Level)> s_doodadTemplates;
++
++    /// <summary>
++    /// Template search for placing: name contains every word, or the exact id. Exact id first, then names that
++    /// start with the search, then the ones most used in the world.
++    /// </summary>
++    public static List<EditorTemplate> SearchTemplates(string type, string query, int limit = 60)
++    {
++        var isNpc = type != "doodad";
++        var list = isNpc
++            ? s_npcTemplates ??= NpcManager.Instance.GetAllTemplates().Values
++                .Select(t => (t.Id, NpcName(t.Id), (int)t.Level)).ToList()
++            : s_doodadTemplates ??= DoodadManager.Instance.GetAllTemplateIds()
++                .Select(id => (id, DoodadName(id), 0)).ToList();
++
++        query = (query ?? "").Trim();
++        if (query.Length == 0)
++            return [];
++        var words = query.Split(' ', StringSplitOptions.RemoveEmptyEntries);
++        uint.TryParse(query, out var exactId);
++
++        var (npcs, doodads) = GetSnapshot();
++        var used = (isNpc ? npcs : doodads).GroupBy(s => s.UnitId).ToDictionary(g => g.Key, g => g.Count());
++
++        return list
++            .Where(t => t.Id == exactId || words.All(w => t.Name.Contains(w, StringComparison.OrdinalIgnoreCase)))
++            .Select(t => (t, used: used.GetValueOrDefault(t.Id)))
++            .OrderByDescending(x => x.t.Id == exactId)
++            .ThenByDescending(x => x.t.Name.StartsWith(query, StringComparison.OrdinalIgnoreCase))
++            .ThenByDescending(x => x.used)
++            .ThenBy(x => x.t.Name)
++            .Take(Math.Clamp(limit, 1, 200))
++            .Select(x => new EditorTemplate(isNpc ? "npc" : "doodad", x.t.Id, x.t.Name, x.t.Level,
++                isNpc ? NpcKind(x.t.Id) : "doodad", x.used,
++                !isNpc || NpcGameData.Instance.GetSpawnerIds(x.t.Id) is { Count: > 0 }))
++            .ToList();
++    }
++
++    /// <summary>enemy = hostile to both Nuian and Harani, guard = hostile to one, otherwise friendly.</summary>
++    private static string NpcKind(uint templateId) => NpcKindCache.GetOrAdd(templateId, id =>
++    {
++        try
++        {
++            var template = NpcManager.Instance.GetTemplate(id);
++            var faction = template == null ? null : FactionManager.Instance.GetFaction(template.FactionId);
++            var nuian = FactionManager.Instance.GetFaction(FactionsEnum.Nuian);
++            var harani = FactionManager.Instance.GetFaction(FactionsEnum.Harani);
++            if (faction == null || nuian == null || harani == null)
++                return "friendly";
++            var hostileToNuian = faction.GetRelationState(nuian) == RelationState.Hostile;
++            var hostileToHarani = faction.GetRelationState(harani) == RelationState.Hostile;
++            return hostileToNuian && hostileToHarani ? "enemy" : hostileToNuian || hostileToHarani ? "guard" : "friendly";
++        }
++        catch (Exception e)
++        {
++            Logger.Debug(e, $"World editor: could not work out the faction of NPC {id}");
++            return "friendly";
++        }
++    });
++
++    /// <summary>Everyone online in the main world, GMs included (the editor is only reachable from this PC).</summary>
++    public static List<EditorPlayer> GetPlayers()
++    {
++        var list = new List<EditorPlayer>();
++        foreach (var c in WorldManager.Instance.GetAllCharacters())
++        {
++            if (c is not { IsOnline: true } || c.Transform.InstanceId != WorldManager.DefaultInstanceId)
++                continue;
++            var p = c.Transform.World.Position;
++            var yaw = c.Transform.World.Rotation.Z;
++            list.Add(new EditorPlayer(c.Name, c.Level, Math.Round(p.X, 2), Math.Round(p.Y, 2), Math.Round(p.Z, 2),
++                Math.Round(yaw * 180 / Math.PI, 1), CharacterManager.Instance.GetEffectiveAccessLevel(c) >= 100));
++        }
++        return list.OrderBy(p => p.Name).ToList();
++    }
++}
+diff --git a/AAEmu.Game/Services/WorldEditor/WorldEditorEdits.cs b/AAEmu.Game/Services/WorldEditor/WorldEditorEdits.cs
+new file mode 100644
+index 0000000..282487a
+--- /dev/null
++++ b/AAEmu.Game/Services/WorldEditor/WorldEditorEdits.cs
+@@ -0,0 +1,415 @@
++using System.Collections.Concurrent;
++using System.Numerics;
++using AAEmu.Game.Core.Managers.World;
++using AAEmu.Game.Core.Packets.G2C;
++using AAEmu.Game.Models.Game.DoodadObj;
++using AAEmu.Game.Models.Game.Models;
++using AAEmu.Game.Models.Game.NPChar;
++using AAEmu.Game.Models.Game.Units.Movements;
++using AAEmu.Game.Models.Game.World.Transform;
++using AAEmu.Game.Models.StaticValues;
++using NLog;
++
++namespace AAEmu.Game.Services.WorldEditor;
++
++public sealed record EditorMoveRequest(string Type, uint Id, uint UnitId, double X, double Y, double Z, double Yaw);
++
++public sealed record EditorIdRequest(string Type, uint Id, uint UnitId);
++
++public sealed record EditorPlaceRequest(string Type, uint UnitId, double X, double Y, double Z, double Yaw);
++
++public sealed record EditorRespawnRequest(string Type, uint Id, uint UnitId, int Seconds);
++
++public sealed record EditorScaleRequest(string Type, uint Id, uint UnitId, double Scale);
++
++public sealed record EditorEditResult(bool Ok, string Message, EditorSpawn Spawn);
++
++/// <summary>
++/// Live edits from the world editor. Changes happen in the running world straight away (players see them), but
++/// only in memory until Save writes them to the editor's own file (WorldEditorStore); the spawn files are never
++/// rewritten. Removing a spawn point only flags it (EditorRemoved), so it can be restored.
++/// </summary>
++public static class WorldEditorEdits
++{
++    private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
++
++    /// <summary>Spawn points changed since the last save ("npc:id" / "doodad:id").</summary>
++    public static ConcurrentDictionary<string, DateTime> Changed { get; } = new();
++
++    public static EditorEditResult Move(EditorMoveRequest r)
++    {
++        if (r == null)
++            return Fail("Invalid position");
++        var bad = CheckPosition(r.X, r.Y, r.Z, r.Yaw);
++        if (bad != null)
++            return Fail(bad);
++
++        var yawRad = (float)(r.Yaw * Math.PI / 180);
++        if (r.Type == "npc")
++        {
++            var spawners = FindNpcSpawners(r.Id, r.UnitId);
++            if (spawners.Count == 0)
++                return Fail("Spawn point not found (it may have been reloaded)");
++
++            // Several spawn points can share one id (a group) or one position object (twins on the same spot): move
++            // them together, keeping their layout. Each position object must change only once.
++            TrackNpcs(r.UnitId, spawners);
++            var anchor = spawners[0].Position;
++            var delta = new Vector3((float)r.X - anchor.X, (float)r.Y - anchor.Y, (float)r.Z - anchor.Z);
++            foreach (var p in spawners.Select(s => s.Position).Distinct(ReferenceEqualityComparer.Instance).Cast<WorldSpawnPosition>())
++            {
++                p.X += delta.X;
++                p.Y += delta.Y;
++                p.Z += delta.Z;
++                p.Yaw = yawRad;
++                p.ZoneId = WorldManager.Instance.GetZoneId(WorldManager.Instance.MainWorld.Template, p.X, p.Y);
++            }
++            foreach (var spawner in spawners)
++                MoveLiveNpcs(spawner, delta, yawRad);
++
++            foreach (var spawner in spawners)
++                Changed[$"npc:{spawner.Id}"] = DateTime.UtcNow;
++            var twins = spawners.Count > 1 ? $" (with {spawners.Count - 1} more on the same spot)" : "";
++            Logger.Info($"World editor: moved NPC spawn #{r.Id}{twins} (template {r.UnitId}) to {r.X:0.##}, {r.Y:0.##}, {r.Z:0.##}, yaw {r.Yaw:0.#}");
++            WorldEditorData.InvalidateSpawns();
++            return new EditorEditResult(true, "Moved", WorldEditorData.DescribeNpc(spawners[0]));
++        }
++
++        if (r.Type == "doodad")
++        {
++            var spawner = FindDoodadSpawner(r.Id, r.UnitId);
++            if (spawner == null)
++                return Fail("Spawn point not found (it may have been reloaded)");
++
++            TrackDoodad(spawner);
++            var p = spawner.Position;
++            p.X = (float)r.X;
++            p.Y = (float)r.Y;
++            p.Z = (float)r.Z;
++            p.Yaw = yawRad;
++            p.ZoneId = WorldManager.Instance.GetZoneId(WorldManager.Instance.MainWorld.Template, p.X, p.Y);
++
++            var doodad = spawner.Last;
++            if (doodad is { Transform: not null } && doodad.ObjId != 0 && !spawner.EditorRemoved)
++            {
++                var rot = doodad.Transform.Local.Rotation;
++                doodad.Transform.Local.SetPosition(p.X, p.Y, p.Z, rot.X, rot.Y, yawRad);
++                // Re-send it to everyone nearby so they see it in the new place
++                doodad.Hide();
++                doodad.Show();
++            }
++
++            Changed[$"doodad:{r.Id}"] = DateTime.UtcNow;
++            Logger.Info($"World editor: moved doodad spawn #{r.Id} (template {r.UnitId}) to {r.X:0.##}, {r.Y:0.##}, {r.Z:0.##}, yaw {r.Yaw:0.#}");
++            WorldEditorData.InvalidateSpawns();
++            return new EditorEditResult(true, "Moved", WorldEditorData.DescribeDoodad(spawner));
++        }
++
++        return Fail("Unknown type");
++    }
++
++    /// <summary>Takes a spawn point out of the world (and stops it respawning) or puts it back.</summary>
++    public static EditorEditResult SetRemoved(EditorIdRequest r, bool removed)
++    {
++        if (r == null)
++            return Fail("Invalid request");
++
++        if (r.Type == "npc")
++        {
++            var spawners = FindNpcSpawners(r.Id, r.UnitId);
++            if (spawners.Count == 0)
++                return Fail("Spawn point not found");
++            TrackNpcs(r.UnitId, spawners);
++            foreach (var spawner in spawners)
++            {
++                spawner.EditorRemoved = removed;
++                if (removed)
++                {
++                    var npcs = LiveNpcs(spawner);
++                    if (npcs.Count > 0)
++                        spawner.DoDespawnsNow(npcs);
++                }
++                // When restored, the spawner's own update loop brings the NPC back once a player is near
++            }
++            foreach (var spawner in spawners)
++                Changed[$"npc:{spawner.Id}"] = DateTime.UtcNow;
++            var twins = spawners.Count > 1 ? $" (with {spawners.Count - 1} more on the same spot)" : "";
++            Logger.Info($"World editor: {(removed ? "removed" : "restored")} NPC spawn #{r.Id}{twins} (template {r.UnitId})");
++            WorldEditorData.InvalidateSpawns();
++            return new EditorEditResult(true, removed ? "Removed" : "Restored", WorldEditorData.DescribeNpc(spawners[0]));
++        }
++
++        if (r.Type == "doodad")
++        {
++            var spawner = FindDoodadSpawner(r.Id, r.UnitId);
++            if (spawner == null)
++                return Fail("Spawn point not found");
++            TrackDoodad(spawner);
++            spawner.EditorRemoved = removed;
++            if (removed)
++            {
++                if (spawner.Last is { ObjId: not 0 } live)
++                    spawner.Despawn(live);
++            }
++            else if (spawner.Last == null || spawner.Last.ObjId == 0)
++            {
++                // Same call the server uses at startup: creates the doodad and puts it into the world
++                spawner.Spawn(0);
++            }
++            Changed[$"doodad:{r.Id}"] = DateTime.UtcNow;
++            Logger.Info($"World editor: {(removed ? "removed" : "restored")} doodad spawn #{r.Id} (template {r.UnitId})");
++            WorldEditorData.InvalidateSpawns();
++            return new EditorEditResult(true, removed ? "Removed" : "Restored", WorldEditorData.DescribeDoodad(spawner));
++        }
++
++        return Fail("Unknown type");
++    }
++
++    /// <summary>
++    /// Creates a new spawn point. NPCs get registered the same way the spawn files do, so they spawn when a player
++    /// is near and respawn like any other; objects appear straight away. Undo = remove.
++    /// </summary>
++    public static EditorEditResult Place(EditorPlaceRequest r)
++    {
++        if (r == null)
++            return Fail("Invalid request");
++        var bad = CheckPosition(r.X, r.Y, r.Z, r.Yaw);
++        if (bad != null)
++            return Fail(bad);
++        var world = WorldManager.Instance.MainWorld;
++        if (world?.SpawnManager == null)
++            return Fail("The world isn't loaded");
++
++        var position = new WorldSpawnPosition
++        {
++            X = (float)r.X, Y = (float)r.Y, Z = (float)r.Z, Yaw = (float)(r.Yaw * Math.PI / 180), WorldId = world.Id
++        };
++        position.ZoneId = WorldManager.Instance.GetZoneId(world.Template, position.X, position.Y);
++
++        if (r.Type == "npc")
++        {
++            var name = WorldEditorData.NpcName(r.UnitId);
++            var spawners = WorldEditorStore.AddNpcSpawnPoint(world.SpawnManager, r.UnitId, position, out var reason);
++            if (spawners == null)
++                return Fail(reason);
++            WorldEditorStore.TrackAdded("npc", r.UnitId, name, position, spawners, null);
++            foreach (var spawner in spawners)
++                Changed[$"npc:{spawner.Id}"] = DateTime.UtcNow;
++            Logger.Info($"World editor: placed new NPC spawn #{spawners[0].Id} {name} (template {r.UnitId}) at {r.X:0.##}, {r.Y:0.##}, {r.Z:0.##}, yaw {r.Yaw:0.#}");
++            WorldEditorData.InvalidateSpawns();
++            return new EditorEditResult(true, "Placed", WorldEditorData.DescribeNpc(spawners[0]));
++        }
++
++        if (r.Type == "doodad")
++        {
++            var name = WorldEditorData.DoodadName(r.UnitId);
++            var spawner = WorldEditorStore.AddDoodadSpawnPoint(world.SpawnManager, r.UnitId, position, out var reason);
++            if (spawner == null)
++                return Fail(reason);
++            WorldEditorStore.TrackAdded("doodad", r.UnitId, name, position, null, spawner);
++            spawner.Spawn(0); // same call the server uses at startup
++            Changed[$"doodad:{spawner.Id}"] = DateTime.UtcNow;
++            Logger.Info($"World editor: placed new doodad spawn #{spawner.Id} {name} (template {r.UnitId}) at {r.X:0.##}, {r.Y:0.##}, {r.Z:0.##}, yaw {r.Yaw:0.#}");
++            WorldEditorData.InvalidateSpawns();
++            return new EditorEditResult(true, "Placed", WorldEditorData.DescribeDoodad(spawner));
++        }
++
++        return Fail("Unknown type");
++    }
++
++    /// <summary>Sets how long the spawn point waits before respawning (0 = the game's own time).</summary>
++    public static EditorEditResult SetRespawn(EditorRespawnRequest r)
++    {
++        if (r == null || r.Seconds < 0 || r.Seconds > 7 * 24 * 3600)
++            return Fail("Respawn time must be between 0 and 604800 seconds (a week)");
++
++        if (r.Type == "npc")
++        {
++            var spawners = FindNpcSpawners(r.Id, r.UnitId);
++            if (spawners.Count == 0)
++                return Fail("Spawn point not found");
++            TrackNpcs(r.UnitId, spawners);
++            foreach (var spawner in spawners)
++            {
++                spawner.EditorRespawnSeconds = r.Seconds;
++                // NPCs alive now got their time when they spawned; this makes their next death use the new one
++                if (r.Seconds > 0)
++                    spawner.RespawnTime = r.Seconds;
++                Changed[$"npc:{spawner.Id}"] = DateTime.UtcNow;
++            }
++            Logger.Info($"World editor: NPC spawn #{r.Id} (template {r.UnitId}) respawn time set to {(r.Seconds > 0 ? $"{r.Seconds} s" : "the game default")}");
++            WorldEditorData.InvalidateSpawns();
++            return new EditorEditResult(true, "Respawn time set", WorldEditorData.DescribeNpc(spawners[0]));
++        }
++
++        if (r.Type == "doodad")
++        {
++            // Objects come back on their own timer from the game data (DoodadFuncFinalTask), not the spawn point's
++            return Fail("Objects respawn on their own timer from the game data, so it can't be set here");
++        }
++
++        return Fail("Unknown type");
++    }
++
++    /// <summary>Sets the size of a spawn point (1 = normal; NPCs: times the template's own size). Live and saved with Save.</summary>
++    public static EditorEditResult SetScale(EditorScaleRequest r)
++    {
++        if (r == null || !double.IsFinite(r.Scale) || r.Scale < 0.1 || r.Scale > 10)
++            return Fail("Size must be between 0.1 and 10 (1 = normal)");
++        var scale = WorldEditorStore.CleanScale(r.Scale); // 1 -> 0 (normal)
++
++        if (r.Type == "npc")
++        {
++            var spawners = FindNpcSpawners(r.Id, r.UnitId);
++            if (spawners.Count == 0)
++                return Fail("Spawn point not found");
++            TrackNpcs(r.UnitId, spawners);
++            foreach (var spawner in spawners)
++            {
++                spawner.EditorScale = scale;
++                Changed[$"npc:{spawner.Id}"] = DateTime.UtcNow;
++                // Npc.Scale reads the spawner's size; re-send so players nearby see it
++                foreach (var npc in LiveNpcs(spawner))
++                {
++                    npc.Hide();
++                    npc.Show();
++                }
++            }
++            Logger.Info($"World editor: NPC spawn #{r.Id} (template {r.UnitId}) size set to {r.Scale:0.##}");
++            WorldEditorData.InvalidateSpawns();
++            return new EditorEditResult(true, "Size set", WorldEditorData.DescribeNpc(spawners[0]));
++        }
++
++        if (r.Type == "doodad")
++        {
++            var spawner = FindDoodadSpawner(r.Id, r.UnitId);
++            if (spawner == null)
++                return Fail("Spawn point not found");
++            TrackDoodad(spawner);
++            spawner.EditorScale = scale;
++            if (spawner.Last is { ObjId: not 0 } doodad && !spawner.EditorRemoved)
++            {
++                doodad.SetScale(scale > 0 ? scale : spawner.Scale > 0 ? spawner.Scale : 1f);
++                doodad.Hide();
++                doodad.Show();
++            }
++            Changed[$"doodad:{r.Id}"] = DateTime.UtcNow;
++            Logger.Info($"World editor: doodad spawn #{r.Id} (template {r.UnitId}) size set to {r.Scale:0.##}");
++            WorldEditorData.InvalidateSpawns();
++            return new EditorEditResult(true, "Size set", WorldEditorData.DescribeDoodad(spawner));
++        }
++
++        return Fail("Unknown type");
++    }
++
++    private static string CheckPosition(double x, double y, double z, double yaw)
++    {
++        if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(z) || !double.IsFinite(yaw))
++            return "Invalid position";
++        var info = WorldEditorData.GetInfo();
++        if (info == null)
++            return "The world isn't loaded";
++        if (x < 0 || y < 0 || x >= info.CellX * info.CellSize || y >= info.CellY * info.CellSize || z < -500 || z > 5000)
++            return "That position is outside the world";
++        return null;
++    }
++
++    /// <summary>Lets the save file know where these spawn points were before the editor first touched them.</summary>
++    private static void TrackNpcs(uint unitId, List<NpcSpawner> spawners)
++    {
++        var name = WorldEditorData.NpcName(unitId);
++        foreach (var group in spawners.GroupBy(s => s.Position, ReferenceEqualityComparer.Instance))
++            WorldEditorStore.Track("npc", unitId, name, (WorldSpawnPosition)group.Key, group.ToList(), null);
++    }
++
++    private static void TrackDoodad(DoodadSpawner spawner) =>
++        WorldEditorStore.Track("doodad", spawner.UnitId, WorldEditorData.DoodadName(spawner.UnitId), spawner.Position, null, spawner);
++
++    /// <summary>Terrain height at x,y (or null where the map has no data).</summary>
++    public static float? Ground(double x, double y)
++    {
++        var t = WorldManager.Instance.MainWorld?.Template;
++        if (t == null)
++            return null;
++        return t.TryGetHeight((float)x, (float)y, out var h) ? h : null;
++    }
++
++    private static void MoveLiveNpcs(NpcSpawner spawner, Vector3 delta, float yaw)
++    {
++        foreach (var npc in LiveNpcs(spawner))
++        {
++            try
++            {
++                var local = npc.Transform.Local;
++                var pos = local.Position + delta;
++                var rot = local.Rotation;
++                local.SetPosition(pos.X, pos.Y, pos.Z, rot.X, rot.Y, yaw);
++                if (npc.Ai != null)
++                {
++                    // Otherwise the AI walks it back to where it used to stand
++                    npc.Ai.HomePosition = pos;
++                    npc.Ai.IdlePosition = pos;
++                }
++
++                var move = (UnitMoveType)MoveType.GetType(MoveTypeEnum.Unit);
++                move.X = pos.X;
++                move.Y = pos.Y;
++                move.Z = pos.Z;
++                var r = local.ToRollPitchYawSBytes();
++                move.RotationX = r.Item1;
++                move.RotationY = r.Item2;
++                move.RotationZ = r.Item3;
++                move.Flags = MoveTypeFlags.Moving;
++                move.DeltaMovement = new sbyte[3];
++                move.Stance = GameStanceType.Relaxed;
++                move.Alertness = MoveTypeAlertness.Idle;
++                move.Time += 50;
++                npc.BroadcastPacket(new SCOneUnitMovementPacket(npc.ObjId, move), false);
++            }
++            catch (Exception e)
++            {
++                Logger.Warn(e, $"World editor: could not move live NPC {npc?.ObjId}");
++            }
++        }
++    }
++
++    private static List<Npc> LiveNpcs(NpcSpawner spawner)
++    {
++        try
++        {
++            return spawner.SpawnedNpcs.Values.SelectMany(list => list.ToArray()).Where(n => n is { IsDead: false }).ToList();
++        }
++        catch (InvalidOperationException)
++        {
++            return [];
++        }
++    }
++
++    /// <summary>
++    /// The spawn point(s) with this id, plus any "twins": other spawn points of the same NPC that share the very same
++    /// position object (the server has many of these, e.g. Bloodhand Charger #11262/#11263). Twins act as one.
++    /// </summary>
++    private static List<NpcSpawner> FindNpcSpawners(uint id, uint unitId)
++    {
++        var world = WorldManager.Instance.MainWorld;
++        if (world?.SpawnManager == null)
++            return [];
++        var all = world.SpawnManager.GetAllSpawners().Values.SelectMany(l => l)
++            .Where(s => s != null && s.UnitId == unitId && s.Position != null)
++            .ToList();
++        var main = all.Where(s => s.Id == id).ToList();
++        if (main.Count == 0)
++            return main;
++        var positions = new HashSet<object>(main.Select(s => s.Position), ReferenceEqualityComparer.Instance);
++        return main.Concat(all.Where(s => s.Id != id && positions.Contains(s.Position))).ToList();
++    }
++
++    private static DoodadSpawner FindDoodadSpawner(uint id, uint unitId)
++    {
++        var world = WorldManager.Instance.MainWorld;
++        return world?.SpawnManager?.GetAllDoodadSpawners()
++            .FirstOrDefault(s => s != null && s.Id == id && s.UnitId == unitId && s.Position != null);
++    }
++
++    private static EditorEditResult Fail(string message) => new(false, message, null);
++}
+diff --git a/AAEmu.Game/Services/WorldEditor/WorldEditorModels.cs b/AAEmu.Game/Services/WorldEditor/WorldEditorModels.cs
+new file mode 100644
+index 0000000..6b2040c
+--- /dev/null
++++ b/AAEmu.Game/Services/WorldEditor/WorldEditorModels.cs
+@@ -0,0 +1,142 @@
++using System.Numerics;
++
++using AAEmu.Game.Physics.Static;
++using AAEmu.Game.Utils.DB;
++using AAEmu.Geometry;
++using AAEmu.Geometry.Source;
++
++using NLog;
++
++namespace AAEmu.Game.Services.WorldEditor;
++
++/// <summary>An object's shape for the editor, in the object's own frame (game axes: x east, y north, z up), unscaled.</summary>
++public sealed record EditorModel(uint Id, uint Phase, string Uri, int Triangles, float[] Positions, int[] Indices, float[] Min, float[] Max);
++
++/// <summary>
++/// Object (doodad) shapes for the 3D editor, read from the game files: the template's model, or its build stage's
++/// own model (doodad_func_groups.model). Uses the visual (render) mesh, falling back to the collision proxy. Has its
++/// own cache and reader so it never touches the collision cache the game itself uses.
++/// </summary>
++public static class WorldEditorModels
++{
++    private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
++    private const int MaxTriangles = 60000;
++
++    private static readonly Lock s_lock = new();
++    private static Dictionary<uint, string> s_templateModels;
++    private static Dictionary<uint, (uint Template, string Uri)> s_phaseModels;
++    private static readonly Dictionary<string, EditorModel> s_byUri = new(StringComparer.OrdinalIgnoreCase);
++    private static readonly ClientFileCollisionAssetSource s_source = new();
++    private static readonly ShipDoodadModelResolver s_resolver = new(s_source);
++
++    /// <summary>The model URI of a template, or of its build stage when that stage has its own model.</summary>
++    public static string UriFor(uint templateId, uint phase)
++    {
++        lock (s_lock)
++        {
++            LoadCatalog();
++            if (phase != 0 && s_phaseModels.TryGetValue(phase, out var p) && p.Template == templateId)
++                return p.Uri;
++            return s_templateModels.GetValueOrDefault(templateId);
++        }
++    }
++
++    /// <summary>Shape of a template (at a build stage), or null if it has no readable model.</summary>
++    public static EditorModel Get(uint templateId, uint phase)
++    {
++        var uri = UriFor(templateId, phase);
++        if (string.IsNullOrWhiteSpace(uri))
++            return null;
++
++        lock (s_lock)
++        {
++            if (s_byUri.TryGetValue(uri, out var cached))
++                return cached == null ? null : cached with { Id = templateId, Phase = phase };
++        }
++
++        EditorModel model = null;
++        try
++        {
++            model = Build(templateId, phase, uri);
++        }
++        catch (Exception e)
++        {
++            Logger.Warn(e, $"World editor: could not read the model of object {templateId} ({uri})");
++        }
++
++        lock (s_lock)
++            s_byUri[uri] = model;
++        return model;
++    }
++
++    private static void LoadCatalog()
++    {
++        if (s_templateModels != null)
++            return;
++        var templates = new Dictionary<uint, string>();
++        var phases = new Dictionary<uint, (uint, string)>();
++        using var connection = SQLite.CreateConnection();
++        using (var command = connection.CreateCommand())
++        {
++            command.CommandText = "SELECT id, model FROM doodad_almighties WHERE model IS NOT NULL AND model <> ''";
++            using var reader = command.ExecuteReader();
++            while (reader.Read())
++                templates[(uint)reader.GetInt64(0)] = reader.GetString(1);
++        }
++        using (var command = connection.CreateCommand())
++        {
++            command.CommandText = "SELECT id, doodad_almighty_id, model FROM doodad_func_groups WHERE model IS NOT NULL AND model <> ''";
++            using var reader = command.ExecuteReader();
++            while (reader.Read())
++                phases[(uint)reader.GetInt64(0)] = ((uint)reader.GetInt64(1), reader.GetString(2));
++        }
++        s_templateModels = templates;
++        s_phaseModels = phases;
++        Logger.Info($"World editor: {templates.Count} object models, {phases.Count} build-stage models");
++    }
++
++    private static EditorModel Build(uint templateId, uint phase, string uri)
++    {
++        var positions = new List<float>();
++        var indices = new List<int>();
++        var min = new Vector3(float.MaxValue);
++        var max = new Vector3(float.MinValue);
++        var triangles = 0;
++
++        foreach (var part in s_resolver.Resolve(uri))
++        {
++            var bytes = s_source.TryReadBytes(part.AssetPath);
++            if (bytes == null)
++                continue;
++            var mesh = CgfRenderReader.Read(bytes, out _);
++            if (mesh is not { TriangleCount: > 0 })
++                mesh = CgfPhysicsReader.Read(bytes, out _);
++            if (mesh is not { TriangleCount: > 0 })
++                continue;
++            if (triangles + mesh.TriangleCount > MaxTriangles)
++            {
++                Logger.Info($"World editor: model {uri} is over {MaxTriangles} triangles, showing part of it");
++                break;
++            }
++
++            var baseIndex = positions.Count / 3;
++            foreach (var v in mesh.Vertices)
++            {
++                var w = Vector3.Transform(v, part.Local);
++                positions.Add(MathF.Round(w.X, 3));
++                positions.Add(MathF.Round(w.Y, 3));
++                positions.Add(MathF.Round(w.Z, 3));
++                min = Vector3.Min(min, w);
++                max = Vector3.Max(max, w);
++            }
++            foreach (var i in mesh.Triangles)
++                indices.Add(baseIndex + i);
++            triangles += mesh.TriangleCount;
++        }
++
++        if (triangles == 0)
++            return null;
++        return new EditorModel(templateId, phase, uri, triangles, positions.ToArray(), indices.ToArray(),
++            [min.X, min.Y, min.Z], [max.X, max.Y, max.Z]);
++    }
++}
+diff --git a/AAEmu.Game/Services/WorldEditor/WorldEditorServer.cs b/AAEmu.Game/Services/WorldEditor/WorldEditorServer.cs
+new file mode 100644
+index 0000000..af8b6cd
+--- /dev/null
++++ b/AAEmu.Game/Services/WorldEditor/WorldEditorServer.cs
+@@ -0,0 +1,209 @@
++using System.Globalization;
++using System.Net;
++using System.Net.Sockets;
++using System.Reflection;
++using System.Text.Json;
++using NetCoreServer;
++using NLog;
++
++namespace AAEmu.Game.Services.WorldEditor;
++
++/// <summary>
++/// HTTP server for the 3D world editor. Bound to 127.0.0.1 only (see WorldEditorService): it is meant for the
++/// person running the server, never for players.
++/// </summary>
++public class WorldEditorServer(IPAddress address, int port) : HttpServer(address, port)
++{
++    private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
++
++    protected override TcpSession CreateSession() => new WorldEditorSession(this);
++
++    protected override void OnError(SocketError error) => Logger.Warn($"World editor server error: {error}");
++}
++
++public class WorldEditorSession(WorldEditorServer server) : HttpSession(server)
++{
++    private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
++    private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
++    private static readonly Lazy<string> EmbeddedPage = new(LoadEmbeddedPage);
++
++    /// <summary>The page is read from WorldEditor\index.html next to the server when it exists (so it can be
++    /// changed with just a browser refresh), otherwise from the copy built into the server.</summary>
++    private static string PagePath => Path.Combine(AppContext.BaseDirectory, "WorldEditor", "index.html");
++
++    private static string PageHtml()
++    {
++        try
++        {
++            if (File.Exists(PagePath))
++                return File.ReadAllText(PagePath);
++        }
++        catch (IOException)
++        {
++            // being written right now: fall back to the built-in copy
++        }
++        return EmbeddedPage.Value;
++    }
++
++    protected override void OnReceivedRequest(HttpRequest request)
++    {
++        HttpResponse response;
++        try
++        {
++            response = request.Method == "POST" ? RouteEdit(request) : Route(request.Method, request.Url);
++        }
++        catch (Exception e)
++        {
++            Logger.Error(e, $"World editor request failed: {request.Url}");
++            response = Text(HttpStatusCode.InternalServerError, "Something went wrong");
++        }
++
++        SendResponseAsync(response);
++    }
++
++    private static HttpResponse Route(string method, string url)
++    {
++        if (method != "GET")
++            return Text(HttpStatusCode.MethodNotAllowed, "Not supported");
++
++        var parts = (url ?? "/").Split('?', 2);
++        var path = parts[0];
++        var query = ParseQuery(parts.Length > 1 ? parts[1] : "");
++
++        switch (path)
++        {
++            case "/":
++            case "/index.html":
++                return Body(HttpStatusCode.OK, "text/html; charset=utf-8", System.Text.Encoding.UTF8.GetBytes(PageHtml()), "no-cache");
++            case "/api/info":
++                return Json(WorldEditorData.GetInfo());
++            case "/api/zonegrid":
++                return Body(HttpStatusCode.OK, "application/octet-stream", WorldEditorData.GetZoneGrid(), "max-age=3600");
++            case "/api/zonenames":
++                return Json(WorldEditorData.GetZoneNames());
++            case "/api/terrain":
++            {
++                var data = WorldEditorData.GetTerrain(Int(query, "cx"), Int(query, "cy"), Int(query, "step", 8));
++                return data == null
++                    ? Text(HttpStatusCode.NotFound, "No such cell")
++                    : Body(HttpStatusCode.OK, "application/octet-stream", data, "max-age=3600");
++            }
++            case "/api/spawns":
++                return Json(WorldEditorData.GetSpawns(Num(query, "x"), Num(query, "y"), Num(query, "r", 300)));
++            case "/api/players":
++                return Json(WorldEditorData.GetPlayers());
++            case "/api/ground":
++                return Json(new { z = WorldEditorEdits.Ground(Num(query, "x"), Num(query, "y")) });
++            case "/api/templates":
++                return Json(WorldEditorData.SearchTemplates(query.GetValueOrDefault("type", "npc"), query.GetValueOrDefault("q", ""), Int(query, "limit", 60)));
++            case "/api/edit/status":
++                return Json(WorldEditorStore.Status());
++            case "/api/model":
++            {
++                // An object's shape (at a build stage); cached by the browser, the game files don't change while running
++                var model = WorldEditorModels.Get((uint)Int(query, "id"), (uint)Int(query, "phase"));
++                return model == null ? Text(HttpStatusCode.NotFound, "No model") : JsonCached(model);
++            }
++        }
++
++        return Text(HttpStatusCode.NotFound, "Not found");
++    }
++
++    /// <summary>
++    /// Changes to the live world. Only the editor page itself may send them: the request must carry the
++    /// X-World-Editor header (which another website can't add without the browser asking us first, and we never
++    /// agree) and, if the browser says where it came from, that must be this editor's own address.
++    /// </summary>
++    private HttpResponse RouteEdit(HttpRequest request)
++    {
++        string origin = null, marker = null;
++        for (var i = 0; i < request.Headers; i++)
++        {
++            var (name, value) = request.Header(i);
++            if (name.Equals("Origin", StringComparison.OrdinalIgnoreCase))
++                origin = value;
++            else if (name.Equals("X-World-Editor", StringComparison.OrdinalIgnoreCase))
++                marker = value;
++        }
++
++        var port = ((WorldEditorServer)Server).Port;
++        var allowedOrigins = new[] { $"http://127.0.0.1:{port}", $"http://localhost:{port}" };
++        if (marker != "1" || (origin != null && !allowedOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase)))
++        {
++            Logger.Warn($"World editor: refused an edit request (origin {origin ?? "none"})");
++            return Text(HttpStatusCode.Forbidden, "Edits are only accepted from the editor page");
++        }
++
++        var path = (request.Url ?? "/").Split('?')[0];
++        var body = request.Body ?? "";
++        switch (path)
++        {
++            case "/api/edit/move":
++                return Json(WorldEditorEdits.Move(JsonSerializer.Deserialize<EditorMoveRequest>(body, JsonOptions)));
++            case "/api/edit/remove":
++                return Json(WorldEditorEdits.SetRemoved(JsonSerializer.Deserialize<EditorIdRequest>(body, JsonOptions), true));
++            case "/api/edit/restore":
++                return Json(WorldEditorEdits.SetRemoved(JsonSerializer.Deserialize<EditorIdRequest>(body, JsonOptions), false));
++            case "/api/edit/place":
++                return Json(WorldEditorEdits.Place(JsonSerializer.Deserialize<EditorPlaceRequest>(body, JsonOptions)));
++            case "/api/edit/respawn":
++                return Json(WorldEditorEdits.SetRespawn(JsonSerializer.Deserialize<EditorRespawnRequest>(body, JsonOptions)));
++            case "/api/edit/scale":
++                return Json(WorldEditorEdits.SetScale(JsonSerializer.Deserialize<EditorScaleRequest>(body, JsonOptions)));
++            case "/api/edit/save":
++                return Json(WorldEditorStore.Save());
++        }
++
++        return Text(HttpStatusCode.NotFound, "Not found");
++    }
++
++    private static Dictionary<string, string> ParseQuery(string q)
++    {
++        var result = new Dictionary<string, string>();
++        foreach (var pair in q.Split('&', StringSplitOptions.RemoveEmptyEntries))
++        {
++            var kv = pair.Split('=', 2);
++            result[Uri.UnescapeDataString(kv[0])] = kv.Length > 1 ? Uri.UnescapeDataString(kv[1]) : "";
++        }
++        return result;
++    }
++
++    private static int Int(Dictionary<string, string> q, string key, int fallback = 0) =>
++        q.TryGetValue(key, out var v) && int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : fallback;
++
++    private static double Num(Dictionary<string, string> q, string key, double fallback = 0) =>
++        q.TryGetValue(key, out var v) && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? n : fallback;
++
++    private static HttpResponse Json(object value) =>
++        Body(HttpStatusCode.OK, "application/json", JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions), "no-cache");
++
++    private static HttpResponse JsonCached(object value) =>
++        Body(HttpStatusCode.OK, "application/json", JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions), "max-age=3600");
++
++    private static HttpResponse Text(HttpStatusCode status, string text) =>
++        Body(status, "text/plain; charset=utf-8", System.Text.Encoding.UTF8.GetBytes(text), "no-cache");
++
++    private static HttpResponse Body(HttpStatusCode status, string contentType, byte[] body, string cache)
++    {
++        var response = new HttpResponse();
++        response.SetBegin((int)status);
++        response.SetHeader("Content-Type", contentType);
++        response.SetHeader("Cache-Control", cache);
++        response.SetHeader("X-Content-Type-Options", "nosniff");
++        response.SetBody(body);
++        return response;
++    }
++
++    private static string LoadEmbeddedPage()
++    {
++        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("AAEmu.Game.WorldEditor.index.html");
++        if (stream == null)
++            return "<h1>World editor page is missing from the build</h1>";
++        using var reader = new StreamReader(stream);
++        return reader.ReadToEnd();
++    }
++
++    protected override void OnReceivedRequestError(HttpRequest request, string error) => Logger.Debug($"World editor request error: {error}");
++
++    protected override void OnError(SocketError error) => Logger.Debug($"World editor session error: {error}");
++}
+diff --git a/AAEmu.Game/Services/WorldEditor/WorldEditorService.cs b/AAEmu.Game/Services/WorldEditor/WorldEditorService.cs
+new file mode 100644
+index 0000000..c2ad5e4
+--- /dev/null
++++ b/AAEmu.Game/Services/WorldEditor/WorldEditorService.cs
+@@ -0,0 +1,41 @@
++using System.Net;
++using AAEmu.Game.Models;
++using Microsoft.Extensions.Hosting;
++using NLog;
++
++namespace AAEmu.Game.Services.WorldEditor;
++
++/// <summary>Starts the 3D world editor page on 127.0.0.1 (World.json WorldEditor* settings).</summary>
++public class WorldEditorService : IHostedService
++{
++    private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
++    private WorldEditorServer _server;
++
++    public Task StartAsync(CancellationToken cancellationToken)
++    {
++        var config = AppConfiguration.Instance?.World;
++        if (config is not { WorldEditorEnabled: true })
++            return Task.CompletedTask;
++
++        try
++        {
++            // Loopback only: the editor can (later) change the world, so nobody else may reach it
++            _server = new WorldEditorServer(IPAddress.Loopback, config.WorldEditorPort);
++            _server.Start();
++            Logger.Info($"World editor started on http://127.0.0.1:{config.WorldEditorPort}/ (this PC only)");
++        }
++        catch (Exception e)
++        {
++            Logger.Error(e, $"World editor could not start on port {config.WorldEditorPort}");
++        }
++
++        return Task.CompletedTask;
++    }
++
++    public Task StopAsync(CancellationToken cancellationToken)
++    {
++        if (_server?.IsStarted ?? false)
++            _server.Stop();
++        return Task.CompletedTask;
++    }
++}
+diff --git a/AAEmu.Game/Services/WorldEditor/WorldEditorStore.cs b/AAEmu.Game/Services/WorldEditor/WorldEditorStore.cs
+new file mode 100644
+index 0000000..3b9d939
+--- /dev/null
++++ b/AAEmu.Game/Services/WorldEditor/WorldEditorStore.cs
+@@ -0,0 +1,428 @@
++using AAEmu.Commons.IO;
++using AAEmu.Game.Core.Managers.UnitManagers;
++using AAEmu.Game.Core.Managers.World;
++using AAEmu.Game.GameData;
++using AAEmu.Game.Models.Game.DoodadObj;
++using AAEmu.Game.Models.Game.NPChar;
++using AAEmu.Game.Models.Game.World;
++using AAEmu.Game.Models.Game.World.Transform;
++using Newtonsoft.Json;
++using NLog;
++
++namespace AAEmu.Game.Services.WorldEditor;
++
++/// <summary>One spawn point in the editor's save file.</summary>
++public sealed class EditorFileEntry
++{
++    public string Type { get; set; } // "npc" or "doodad"
++    public uint UnitId { get; set; }
++    public string Name { get; set; } // only to make the file readable
++
++    /// <summary>Where the spawn files put it (how it's found again at startup). Not set for added spawn points.</summary>
++    public double? OrigX { get; set; }
++    public double? OrigY { get; set; }
++    public double? OrigZ { get; set; }
++
++    public double X { get; set; }
++    public double Y { get; set; }
++    public double Z { get; set; }
++    public double Yaw { get; set; } // degrees
++    public bool Removed { get; set; }
++    public int RespawnSeconds { get; set; } // 0 = the game's own time
++    public double Scale { get; set; } // 0 = normal size (NPCs: times the template's scale)
++}
++
++public sealed class EditorFile
++{
++    public int Version { get; set; } = 1;
++    public DateTime SavedUtc { get; set; }
++    public List<EditorFileEntry> Changed { get; set; } = [];
++    public List<EditorFileEntry> Added { get; set; } = [];
++}
++
++public sealed record EditorSaveResult(bool Ok, string Message, int Changed, int Added, string Backup);
++
++public sealed record EditorStatus(int Unsaved, int Saved, DateTime? LastSavedUtc, string File, string LoadError, int Unmatched);
++
++/// <summary>
++/// The world editor's save file, Data/Worlds/main_world/world_editor.json. It only holds the editor's own changes
++/// (moved, removed, re-timed and added spawn points); the game's spawn files are never rewritten. Before each save
++/// the previous file is copied to world_editor_backups. At startup the file is applied right after the spawn
++/// files load, before anything spawns.
++/// </summary>
++public static class WorldEditorStore
++{
++    private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
++    private static readonly Lock StoreLock = new();
++
++    public const string FileName = "world_editor.json";
++    private const string BackupFolder = "world_editor_backups";
++
++    /// <summary>Every spawn point the editor has touched, by its position object (shared by twins).</summary>
++    private static readonly Dictionary<WorldSpawnPosition, Tracked> s_tracked = new(ReferenceEqualityComparer.Instance);
++
++    /// <summary>Entries from the file that matched nothing at startup; kept so a save doesn't lose them.</summary>
++    private static readonly List<EditorFileEntry> s_unmatched = [];
++
++    private static string s_worldPath;
++    private static string s_loadError;
++    private static DateTime? s_lastSavedUtc;
++    private static int s_savedCount;
++
++    private sealed class Tracked
++    {
++        public string Type;
++        public uint UnitId;
++        public string Name;
++        public bool Added;
++        public double OrigX, OrigY, OrigZ, OrigYaw;
++        public WorldSpawnPosition Position;
++        public List<NpcSpawner> Npcs;
++        public DoodadSpawner Doodad;
++
++        public bool Removed => Npcs is { Count: > 0 } ? Npcs[0].EditorRemoved : Doodad?.EditorRemoved ?? false;
++        public int Respawn => Npcs is { Count: > 0 } ? Npcs[0].EditorRespawnSeconds : Doodad?.EditorRespawnSeconds ?? 0;
++        public float Scale => Npcs is { Count: > 0 } ? Npcs[0].EditorScale : Doodad?.EditorScale ?? 0;
++    }
++
++    private static string WorldPath => s_worldPath ??= Path.Combine(FileManager.AppPath, "Data", "Worlds", "main_world");
++    private static string FilePath => Path.Combine(WorldPath, FileName);
++
++    /// <summary>Remember where an existing spawn point was before its first edit (no-op if already known).</summary>
++    public static void Track(string type, uint unitId, string name, WorldSpawnPosition position, List<NpcSpawner> npcs, DoodadSpawner doodad)
++    {
++        lock (StoreLock)
++        {
++            if (s_tracked.TryGetValue(position, out var known))
++            {
++                if (npcs != null)
++                    known.Npcs = npcs.Union(known.Npcs ?? []).ToList();
++                return;
++            }
++
++            s_tracked[position] = new Tracked
++            {
++                Type = type, UnitId = unitId, Name = name, Position = position, Npcs = npcs, Doodad = doodad,
++                OrigX = position.X, OrigY = position.Y, OrigZ = position.Z, OrigYaw = position.Yaw
++            };
++        }
++    }
++
++    /// <summary>A spawn point the editor created.</summary>
++    public static void TrackAdded(string type, uint unitId, string name, WorldSpawnPosition position, List<NpcSpawner> npcs, DoodadSpawner doodad)
++    {
++        lock (StoreLock)
++        {
++            s_tracked[position] = new Tracked
++            {
++                Type = type, UnitId = unitId, Name = name, Position = position, Npcs = npcs, Doodad = doodad, Added = true
++            };
++        }
++    }
++
++    public static bool IsAdded(WorldSpawnPosition position)
++    {
++        if (position == null)
++            return false;
++        lock (StoreLock)
++            return s_tracked.TryGetValue(position, out var t) && t.Added;
++    }
++
++    public static EditorStatus Status()
++    {
++        lock (StoreLock)
++        {
++            return new EditorStatus(WorldEditorEdits.Changed.Count, s_savedCount, s_lastSavedUtc,
++                Path.Combine("Data", "Worlds", "main_world", FileName), s_loadError, s_unmatched.Count);
++        }
++    }
++
++    /// <summary>Startup: apply the saved file to the spawn points that were just loaded (main world only).</summary>
++    public static void ApplySaved(SpawnManager spawnManager, WorldInstance world)
++    {
++        s_worldPath = Path.Combine(FileManager.AppPath, "Data", "Worlds", world.Template.Name);
++        if (!File.Exists(FilePath))
++            return;
++
++        EditorFile file;
++        try
++        {
++            file = JsonConvert.DeserializeObject<EditorFile>(File.ReadAllText(FilePath)) ?? new EditorFile();
++        }
++        catch (Exception e)
++        {
++            // Don't guess: leave the world as the spawn files have it and refuse to save over the file
++            s_loadError = $"{FileName} could not be read ({e.Message}). Nothing from it was applied and saving is off until it is fixed or moved away.";
++            Logger.Error(e, $"World editor: {s_loadError}");
++            return;
++        }
++
++        var changed = 0;
++        var added = 0;
++        lock (StoreLock)
++        {
++            s_unmatched.Clear();
++            foreach (var entry in file.Changed ?? [])
++            {
++                if (ApplyChanged(spawnManager, world, entry))
++                    changed++;
++                else
++                {
++                    s_unmatched.Add(entry);
++                    Logger.Warn($"World editor: saved change for {entry.Type} {entry.UnitId} ({entry.Name}) at {entry.OrigX:0.##}, {entry.OrigY:0.##} matches no spawn point any more (spawn files changed?). It is kept in the file.");
++                }
++            }
++
++            foreach (var entry in file.Added ?? [])
++            {
++                if (ApplyAdded(spawnManager, world, entry))
++                    added++;
++                else
++                {
++                    s_unmatched.Add(entry);
++                    Logger.Warn($"World editor: could not add saved {entry.Type} {entry.UnitId} ({entry.Name}) at {entry.X:0.##}, {entry.Y:0.##}. It is kept in the file.");
++                }
++            }
++
++            s_savedCount = changed + added;
++            s_lastSavedUtc = file.SavedUtc == default ? null : file.SavedUtc;
++        }
++
++        Logger.Info($"World editor: applied {FileName}: {changed} changed and {added} added spawn points" +
++                    (s_unmatched.Count > 0 ? $", {s_unmatched.Count} could not be applied (see warnings)" : ""));
++    }
++
++    private static bool ApplyChanged(SpawnManager spawnManager, WorldInstance world, EditorFileEntry e)
++    {
++        if (e.OrigX == null || e.OrigY == null || e.OrigZ == null)
++            return false;
++
++        bool Near(WorldSpawnPosition p) =>
++            Math.Abs(p.X - e.OrigX.Value) < 0.01 && Math.Abs(p.Y - e.OrigY.Value) < 0.01 && Math.Abs(p.Z - e.OrigZ.Value) < 0.05;
++
++        if (e.Type == "npc")
++        {
++            var groups = spawnManager.GetAllSpawners().Values.SelectMany(l => l)
++                .Where(s => s != null && s.UnitId == e.UnitId && s.Position != null && Near(s.Position))
++                .GroupBy(s => s.Position, ReferenceEqualityComparer.Instance)
++                .ToList();
++            foreach (var group in groups)
++            {
++                var position = (WorldSpawnPosition)group.Key;
++                var npcs = group.ToList();
++                s_tracked[position] = new Tracked
++                {
++                    Type = "npc", UnitId = e.UnitId, Name = e.Name, Position = position, Npcs = npcs,
++                    OrigX = position.X, OrigY = position.Y, OrigZ = position.Z, OrigYaw = position.Yaw
++                };
++                SetPose(world, position, e);
++                foreach (var npc in npcs)
++                {
++                    npc.EditorRemoved = e.Removed;
++                    npc.EditorRespawnSeconds = Math.Max(0, e.RespawnSeconds);
++                    npc.EditorScale = CleanScale(e.Scale);
++                }
++            }
++            return groups.Count > 0;
++        }
++
++        if (e.Type == "doodad")
++        {
++            var doodads = spawnManager.GetAllDoodadSpawners()
++                .Where(s => s != null && s.UnitId == e.UnitId && s.Position != null && Near(s.Position))
++                .ToList();
++            foreach (var doodad in doodads)
++            {
++                var position = doodad.Position;
++                s_tracked[position] = new Tracked
++                {
++                    Type = "doodad", UnitId = e.UnitId, Name = e.Name, Position = position, Doodad = doodad,
++                    OrigX = position.X, OrigY = position.Y, OrigZ = position.Z, OrigYaw = position.Yaw
++                };
++                SetPose(world, position, e);
++                doodad.EditorRemoved = e.Removed;
++                doodad.EditorRespawnSeconds = Math.Max(0, e.RespawnSeconds);
++                doodad.EditorScale = CleanScale(e.Scale);
++            }
++            return doodads.Count > 0;
++        }
++
++        return false;
++    }
++
++    private static bool ApplyAdded(SpawnManager spawnManager, WorldInstance world, EditorFileEntry e)
++    {
++        var position = new WorldSpawnPosition { WorldId = world.Id };
++        SetPose(world, position, e);
++
++        if (e.Type == "npc")
++        {
++            var npcs = AddNpcSpawnPoint(spawnManager, e.UnitId, position, out _);
++            if (npcs == null)
++                return false;
++            foreach (var npc in npcs)
++            {
++                npc.EditorRespawnSeconds = Math.Max(0, e.RespawnSeconds);
++                npc.EditorScale = CleanScale(e.Scale);
++            }
++            s_tracked[position] = new Tracked { Type = "npc", UnitId = e.UnitId, Name = e.Name, Position = position, Npcs = npcs, Added = true };
++            return true;
++        }
++
++        if (e.Type == "doodad")
++        {
++            var doodad = AddDoodadSpawnPoint(spawnManager, e.UnitId, position, out _);
++            if (doodad == null)
++                return false;
++            doodad.EditorRespawnSeconds = Math.Max(0, e.RespawnSeconds);
++            doodad.EditorScale = CleanScale(e.Scale);
++            s_tracked[position] = new Tracked { Type = "doodad", UnitId = e.UnitId, Name = e.Name, Position = position, Doodad = doodad, Added = true };
++            return true;
++        }
++
++        return false;
++    }
++
++    /// <summary>Editor sizes are 0 (normal) or 0.1 .. 10; anything else from the file counts as normal.</summary>
++    public static float CleanScale(double scale) =>
++        double.IsFinite(scale) && scale >= 0.1 && scale <= 10 && Math.Abs(scale - 1) > 0.0001 ? (float)scale : 0f;
++
++    private static void SetPose(WorldInstance world, WorldSpawnPosition p, EditorFileEntry e)
++    {
++        p.X = (float)e.X;
++        p.Y = (float)e.Y;
++        p.Z = (float)e.Z;
++        p.Yaw = (float)(e.Yaw * Math.PI / 180.0);
++        p.ZoneId = WorldManager.Instance.GetZoneId(world.Template, p.X, p.Y);
++    }
++
++    /// <summary>
++    /// Registers a new NPC spawn point the same way the spawn files do (one spawner per game spawner id, all sharing
++    /// the position). Returns null and a reason when that isn't possible.
++    /// </summary>
++    public static List<NpcSpawner> AddNpcSpawnPoint(SpawnManager spawnManager, uint unitId, WorldSpawnPosition position, out string reason)
++    {
++        reason = null;
++        if (!NpcManager.Instance.Exist(unitId))
++        {
++            reason = "No NPC with that id";
++            return null;
++        }
++        if (NpcGameData.Instance.GetSpawnerIds(unitId) is not { Count: > 0 })
++        {
++            // The server's fallback for these doesn't register anything, so don't pretend
++            reason = "This NPC has no spawn data in the game files, so it can't be given a spawn point";
++            return null;
++        }
++
++        spawnManager.AddNpcSpawner(new NpcSpawner { UnitId = unitId, Position = position });
++        var npcs = spawnManager.GetAllSpawners().Values.SelectMany(l => l)
++            .Where(s => ReferenceEquals(s?.Position, position))
++            .ToList();
++        if (npcs.Count == 0)
++        {
++            reason = "The server didn't accept the spawn point";
++            return null;
++        }
++        return npcs;
++    }
++
++    public static DoodadSpawner AddDoodadSpawnPoint(SpawnManager spawnManager, uint unitId, WorldSpawnPosition position, out string reason)
++    {
++        reason = null;
++        if (!DoodadManager.Instance.Exist(unitId))
++        {
++            reason = "No object with that id";
++            return null;
++        }
++
++        var spawner = new DoodadSpawner { UnitId = unitId, Position = position, Scale = 0 };
++        spawnManager.AddDoodadSpawner(spawner);
++        return spawner;
++    }
++
++    /// <summary>Writes every editor change to the save file, after copying the previous file to the backups folder.</summary>
++    public static EditorSaveResult Save()
++    {
++        lock (StoreLock)
++        {
++            if (s_loadError != null)
++                return new EditorSaveResult(false, s_loadError, 0, 0, null);
++
++            var file = new EditorFile { SavedUtc = DateTime.UtcNow };
++            foreach (var t in s_tracked.Values)
++            {
++                var p = t.Position;
++                var entry = new EditorFileEntry
++                {
++                    Type = t.Type, UnitId = t.UnitId, Name = t.Name,
++                    // Exact values (no rounding), so a spawn point that only got removed or re-timed doesn't shift
++                    X = p.X, Y = p.Y, Z = p.Z,
++                    Yaw = p.Yaw * 180.0 / Math.PI,
++                    Removed = t.Removed, RespawnSeconds = t.Respawn, Scale = t.Scale
++                };
++
++                if (t.Added)
++                {
++                    if (!entry.Removed) // added then removed: nothing to keep
++                        file.Added.Add(entry);
++                    continue;
++                }
++
++                var moved = Math.Abs(p.X - t.OrigX) > 0.001 || Math.Abs(p.Y - t.OrigY) > 0.001 || Math.Abs(p.Z - t.OrigZ) > 0.001
++                            || Math.Abs(p.Yaw - t.OrigYaw) > 0.0001;
++                if (!moved && !entry.Removed && entry.RespawnSeconds == 0 && entry.Scale == 0)
++                    continue; // back where it started
++
++                // Exact float values, so startup finds it again
++                entry.OrigX = t.OrigX;
++                entry.OrigY = t.OrigY;
++                entry.OrigZ = t.OrigZ;
++                file.Changed.Add(entry);
++            }
++
++            foreach (var e in s_unmatched)
++            {
++                if (e.OrigX != null)
++                    file.Changed.Add(e);
++                else
++                    file.Added.Add(e);
++            }
++
++            string backup = null;
++            try
++            {
++                Directory.CreateDirectory(WorldPath);
++                if (File.Exists(FilePath))
++                {
++                    var backupDir = Path.Combine(WorldPath, BackupFolder);
++                    Directory.CreateDirectory(backupDir);
++                    var stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
++                    backup = Path.Combine(backupDir, $"world_editor_{stamp}.json");
++                    for (var n = 2; File.Exists(backup); n++)
++                        backup = Path.Combine(backupDir, $"world_editor_{stamp}_{n}.json");
++                    File.Copy(FilePath, backup);
++                }
++
++                // Write next to it first, then swap, so a crash mid-write can't leave half a file
++                var temp = FilePath + ".tmp";
++                File.WriteAllText(temp, JsonConvert.SerializeObject(file, Formatting.Indented,
++                    new JsonSerializerSettings { NullValueHandling = NullValueHandling.Ignore }));
++                File.Move(temp, FilePath, true);
++            }
++            catch (Exception ex)
++            {
++                Logger.Error(ex, "World editor: saving failed");
++                return new EditorSaveResult(false, $"Saving failed: {ex.Message}", 0, 0, backup);
++            }
++
++            WorldEditorEdits.Changed.Clear();
++            s_lastSavedUtc = file.SavedUtc;
++            s_savedCount = file.Changed.Count + file.Added.Count;
++            var backupName = backup == null ? null : Path.Combine(BackupFolder, Path.GetFileName(backup));
++            Logger.Info($"World editor: saved {file.Changed.Count} changed and {file.Added.Count} added spawn points to {FileName}" +
++                        (backupName != null ? $" (previous file backed up to {backupName})" : ""));
++            return new EditorSaveResult(true, "Saved", file.Changed.Count, file.Added.Count, backupName);
++        }
++    }
++}
+diff --git a/AAEmu.Game/Services/WorldEditor/index.html b/AAEmu.Game/Services/WorldEditor/index.html
+new file mode 100644
+index 0000000..da289b1
+--- /dev/null
++++ b/AAEmu.Game/Services/WorldEditor/index.html
+@@ -0,0 +1,1231 @@
++<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>AAEmu World Editor</title>
++<style>
++  :root {
++    --bg: #0e0d10; --panel: #16151a; --panel-2: #1d1b21; --line: #2c2830; --text: #ece6da; --muted: #8f877b;
++    --gold: #c9a45c; --gold-light: #e9d19a; --red: #d8453f; --orange: #e08a2e; --green: #4fb35a; --blue: #4a90e8; --yellow: #f2d24b;
++  }
++  * { box-sizing: border-box; }
++  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.4 "Segoe UI", system-ui, sans-serif; overflow: hidden; }
++  #view { position: fixed; inset: 36px 300px 26px 260px; }
++  #view canvas { display: block; width: 100%; height: 100%; }
++  header { position: fixed; top: 0; left: 0; right: 0; height: 36px; display: flex; align-items: center; gap: 12px; padding: 0 14px;
++           background: var(--panel); border-bottom: 1px solid var(--line); }
++  header b { color: var(--gold-light); letter-spacing: .08em; font-weight: 600; }
++  header .tag { color: var(--muted); font-size: 12px; }
++  header .spacer { flex: 1; }
++  header button { padding: 3px 10px; }
++  #changes { color: var(--muted); font-size: 12px; }
++  aside { position: fixed; top: 36px; bottom: 26px; overflow-y: auto; background: var(--panel); padding: 12px 14px; }
++  #left { left: 0; width: 260px; border-right: 1px solid var(--line); }
++  #right { right: 0; width: 300px; border-left: 1px solid var(--line); }
++  h2 { margin: 14px 0 8px; font-size: 11px; font-weight: 600; letter-spacing: .14em; color: var(--gold-light); text-transform: uppercase; }
++  h2:first-child { margin-top: 0; }
++  footer { position: fixed; left: 0; right: 0; bottom: 0; height: 26px; display: flex; align-items: center; gap: 18px; padding: 0 12px;
++           background: var(--panel); border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; }
++  footer span b { color: var(--text); font-weight: 500; }
++  label.row { display: flex; align-items: center; gap: 8px; padding: 3px 0; cursor: pointer; }
++  .swatch { width: 11px; height: 11px; border-radius: 2px; flex: none; }
++  input[type=number], input[type=text] { width: 100%; background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 3px; padding: 5px 7px; font: inherit; }
++  input[type=number]:focus, input[type=text]:focus { outline: none; border-color: var(--gold); }
++  input[type=range] { width: 100%; accent-color: var(--gold); }
++  button { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 3px; padding: 5px 10px; font: inherit; cursor: pointer; }
++  button:hover:not(:disabled) { border-color: var(--gold); }
++  button:disabled { opacity: .4; cursor: default; }
++  button.primary { border-color: var(--gold); color: var(--gold-light); }
++  button.active { background: #3a3122; border-color: var(--gold); color: var(--gold-light); }
++  button.danger:hover:not(:disabled) { border-color: var(--red); color: #f0a09a; }
++  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
++  .fields { display: grid; grid-template-columns: 34px 1fr; gap: 5px 8px; align-items: center; }
++  .fields label { color: var(--muted); }
++  .btnrow { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
++  .players div { padding: 4px 6px; border-radius: 3px; cursor: pointer; display: flex; justify-content: space-between; }
++  .players div:hover { background: var(--panel-2); }
++  .muted { color: var(--muted); }
++  .small { font-size: 12px; }
++  dl { display: grid; grid-template-columns: 92px 1fr; gap: 4px 8px; margin: 0; }
++  dt { color: var(--muted); }
++  dd { margin: 0; word-break: break-word; }
++  #selTitle { font-size: 15px; color: var(--text); margin-bottom: 2px; }
++  #selKind { font-size: 12px; margin-bottom: 10px; }
++  #removedNote { display: none; margin: 8px 0; padding: 6px 8px; border: 1px solid #5a2a28; border-radius: 3px; color: #f0a09a; font-size: 12px; }
++  .keys { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-size: 12px; }
++  .keys kbd { background: var(--panel-2); border: 1px solid var(--line); border-radius: 3px; padding: 0 5px; color: var(--gold-light); font: 11px Consolas, monospace; white-space: nowrap; }
++  #tip { position: fixed; pointer-events: none; background: rgba(14,13,16,.92); border: 1px solid var(--line); border-radius: 3px; padding: 4px 8px; font-size: 12px; display: none; z-index: 5; }
++  .nametag { position: fixed; pointer-events: none; transform: translate(-50%, -100%); color: var(--yellow); font-size: 12px; text-shadow: 0 1px 2px #000, 0 0 4px #000; white-space: nowrap; }
++  #toast { position: fixed; left: 50%; top: 50px; transform: translateX(-50%); background: var(--panel-2); border: 1px solid var(--gold); border-radius: 3px; padding: 6px 12px; display: none; z-index: 6; }
++  #toast.error { border-color: var(--red); }
++  #changes.unsaved { color: var(--orange); }
++  .seg { display: grid; grid-template-columns: 1fr 1fr; margin-bottom: 6px; }
++  .seg button:first-child { border-radius: 3px 0 0 3px; }
++  .seg button:last-child { border-radius: 0 3px 3px 0; border-left: none; }
++  .results { margin-top: 6px; max-height: 260px; overflow-y: auto; }
++  .results > div { padding: 4px 6px; border-radius: 3px; cursor: pointer; }
++  .results > div:hover { background: var(--panel-2); }
++  .results > div.on { background: #3a3122; outline: 1px solid var(--gold); }
++  .results > div.off { opacity: .45; cursor: not-allowed; }
++  .results .sub { color: var(--muted); font-size: 11px; }
++  #placing { display: none; margin-top: 6px; padding: 6px 8px; border: 1px solid var(--gold); border-radius: 3px; font-size: 12px; color: var(--gold-light); }
++  .inline { display: flex; gap: 6px; align-items: center; }
++  .inline input { flex: 1; }
++  #addedNote { display: none; margin: 0 0 8px; font-size: 12px; color: var(--gold-light); }
++</style>
++<script type="importmap">{ "imports": {
++  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
++  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
++} }</script>
++</head>
++<body>
++<header>
++  <b>AAEMU WORLD EDITOR</b>
++  <span class="tag">Milestone 3 · edits are live in game · Save keeps them after a restart · this PC only</span>
++  <span class="spacer"></span>
++  <span id="changes">no changes yet</span>
++  <button id="undoBtn" disabled title="Ctrl+Z">Undo</button>
++  <button id="redoBtn" disabled title="Ctrl+Y">Redo</button>
++  <button id="saveBtn" class="primary" disabled title="Ctrl+S">Save</button>
++</header>
++
++<aside id="left">
++  <h2>Go to</h2>
++  <div class="grid2">
++    <input id="gx" type="number" placeholder="X">
++    <input id="gy" type="number" placeholder="Y">
++  </div>
++  <div style="margin-top:6px"><button class="primary" id="goBtn">Fly there</button></div>
++
++  <h2>Add to the world</h2>
++  <div class="seg"><button id="tNpc" class="active">NPCs</button><button id="tDoodad">Objects</button></div>
++  <input type="text" id="search" placeholder="Search a name or id..." autocomplete="off">
++  <div class="results" id="results"></div>
++  <div id="placing"></div>
++
++  <h2>Online</h2>
++  <div class="players" id="players"><span class="muted small">Nobody online</span></div>
++
++  <h2>Show</h2>
++  <label class="row"><input type="checkbox" id="fEnemy" checked><span class="swatch" style="background:var(--red)"></span>Enemies</label>
++  <label class="row"><input type="checkbox" id="fGuard" checked><span class="swatch" style="background:var(--orange)"></span>Faction guards</label>
++  <label class="row"><input type="checkbox" id="fFriendly" checked><span class="swatch" style="background:var(--green)"></span>Friendly NPCs</label>
++  <label class="row"><input type="checkbox" id="fDoodad" checked><span class="swatch" style="background:var(--blue)"></span>Objects</label>
++  <label class="row" title="Draw each object's real shape from the game files (within 250 m of the camera)"><input type="checkbox" id="fModels" checked><span class="swatch" style="background:#9cc4f2"></span>Object shapes</label>
++  <label class="row"><input type="checkbox" id="fRemoved" checked><span class="swatch" style="background:#6a6670"></span>Removed (ghosts)</label>
++  <label class="row"><input type="checkbox" id="fPlayer" checked><span class="swatch" style="background:var(--yellow)"></span>Players</label>
++  <label class="row"><input type="checkbox" id="fBorders" checked><span class="swatch" style="background:var(--gold)"></span>Zone borders</label>
++  <label class="row"><input type="checkbox" id="fWater" checked><span class="swatch" style="background:#2d6f9e"></span>Water</label>
++
++  <h2>Spawn radius <span class="muted" id="radiusVal">300 m</span></h2>
++  <input type="range" id="radius" min="100" max="1000" step="50" value="300">
++
++  <h2>Controls</h2>
++  <div class="keys">
++    <kbd>Right mouse</kbd><span>hold to look around</span>
++    <kbd>W A S D</kbd><span>fly</span>
++    <kbd>Q / E</kbd><span>down / up</span>
++    <kbd>Shift</kbd><span>fly 4× faster</span>
++    <kbd>Wheel</kbd><span>change fly speed</span>
++    <kbd>Left click</kbd><span>select</span>
++    <kbd>G</kbd><span>move (drag the arrows)</span>
++    <kbd>R</kbd><span>rotate (drag the ring)</span>
++    <kbd>Del</kbd><span>remove</span>
++    <kbd>Click ground</kbd><span>place (after picking from Add)</span>
++    <kbd>Shift+click</kbd><span>place and keep placing</span>
++    <kbd>Ctrl+S</kbd><span>save</span>
++    <kbd>Ctrl+Z / Y</kbd><span>undo / redo</span>
++    <kbd>F</kbd><span>fly to selection</span>
++    <kbd>Esc</kbd><span>stop placing / deselect</span>
++  </div>
++</aside>
++
++<aside id="right">
++  <h2>Selection</h2>
++  <div id="selNone" class="muted">Click a cube to see what it is.</div>
++  <div id="sel" style="display:none">
++    <div id="selTitle"></div>
++    <div id="selKind" class="muted"></div>
++    <div id="addedNote">Added in the editor</div>
++    <div id="removedNote">Removed: it won't spawn until you restore it.</div>
++
++    <div id="editBox">
++      <h2>Position</h2>
++      <div class="fields">
++        <label for="eX">X</label><input id="eX" type="number" step="0.1">
++        <label for="eY">Y</label><input id="eY" type="number" step="0.1">
++        <label for="eZ">Z</label><input id="eZ" type="number" step="0.1">
++        <label for="eYaw">Yaw°</label><input id="eYaw" type="number" step="1">
++      </div>
++      <div class="btnrow">
++        <button class="primary" id="applyBtn" title="Enter">Apply</button>
++        <button id="snapBtn">Snap to ground</button>
++      </div>
++      <label class="row small" style="margin-top:6px"><input type="checkbox" id="autoSnap" checked>Snap to the ground after dragging</label>
++      <div class="btnrow">
++        <button id="moveBtn" title="G">Move (G)</button>
++        <button id="rotateBtn" title="R">Rotate (R)</button>
++        <button class="danger" id="deleteBtn" title="Delete">Remove</button>
++        <button id="restoreBtn" style="display:none">Restore</button>
++      </div>
++
++      <h2>Size</h2>
++      <div class="inline">
++        <input id="eScale" type="number" min="0.1" max="10" step="0.1" title="1 = normal size">
++        <button id="scaleBtn">Set</button>
++        <button id="scaleDown" title="Smaller ([)">−</button>
++        <button id="scaleUp" title="Bigger (])">+</button>
++        <button id="scaleReset" title="Back to normal size">1×</button>
++      </div>
++      <div class="muted small" style="margin-top:4px">1 = normal size, from 0.1 to 10. Keys [ and ] step it.</div>
++
++      <div id="respBox">
++      <h2>Respawn</h2>
++      <div class="inline">
++        <input id="eResp" type="number" min="0" max="604800" step="1" placeholder="seconds">
++        <button id="respBtn">Set</button>
++      </div>
++      <div class="muted small" id="respHint" style="margin-top:4px"></div>
++      </div>
++    </div>
++
++    <h2>Details</h2>
++    <dl id="selInfo"></dl>
++    <div class="btnrow">
++      <button id="focusBtn">Fly to (F)</button>
++      <button id="copyBtn">Copy /move command</button>
++    </div>
++    <p class="muted small">Edits show in game straight away. Save keeps them after a server restart: they go to Data/Worlds/main_world/world_editor.json (the old file is backed up first). The game's own spawn files are never changed.</p>
++  </div>
++</aside>
++
++<div id="view"></div>
++<div id="tip"></div>
++<div id="toast"></div>
++<div id="tags"></div>
++
++<footer>
++  <span>camera <b id="sCam">-</b></span>
++  <span>zone <b id="sZone">-</b></span>
++  <span>speed <b id="sSpeed">-</b></span>
++  <span>spawns <b id="sSpawns">-</b></span>
++  <span id="sLoad"></span>
++  <span style="margin-left:auto"><b id="sFps">-</b> fps</span>
++</footer>
++
++<script type="module">
++import * as THREE from 'three';
++import { TransformControls } from 'three/addons/controls/TransformControls.js';
++import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
++
++// World (game) coordinates: X east, Y north, Z up.  three.js: x = X, y = Z (up), z = -Y.
++// Game yaw: forward = (-sin yaw, cos yaw), i.e. 0 = north, counter-clockwise from above. With z = -Y and the
++// "nose" on local -Z, three's rotation.y is exactly the game yaw (radians).
++const toThree = (x, y, z) => new THREE.Vector3(x, z, -y);
++const $ = id => document.getElementById(id);
++
++const COLORS = { enemy: 0xd8453f, guard: 0xe08a2e, friendly: 0x4fb35a, doodad: 0x4a90e8, player: 0xf2d24b, removed: 0x6a6670 };
++const SKY = 0x9fb3c4;
++
++// ---------- Renderer, scene, camera ----------
++const host = $('view');
++const renderer = new THREE.WebGLRenderer({ antialias: true });
++renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
++host.appendChild(renderer.domElement);
++const scene = new THREE.Scene();
++scene.background = new THREE.Color(SKY);
++scene.fog = new THREE.Fog(SKY, 900, 2600);
++const camera = new THREE.PerspectiveCamera(60, 1, 0.5, 6000);
++camera.rotation.order = 'YXZ';
++scene.add(new THREE.HemisphereLight(0xdfe8f0, 0x3a3226, 1.1));
++const sun = new THREE.DirectionalLight(0xfff1dc, 1.6);
++sun.position.set(0.6, 1, 0.35);
++scene.add(sun);
++
++function resize() {
++  const w = host.clientWidth, h = host.clientHeight;
++  renderer.setSize(w, h, false);
++  camera.aspect = w / h;
++  camera.updateProjectionMatrix();
++}
++window.addEventListener('resize', resize);
++resize();
++
++// ---------- World info and zone grid ----------
++let info = null, zoneGrid = null, zoneW = 0, zoneH = 0, zoneNames = {};
++const zoneAt = (x, y) => {
++  if (!zoneGrid) return 0;
++  const rx = Math.floor(x / info.regionSize), ry = Math.floor(y / info.regionSize);
++  if (rx < 0 || ry < 0 || rx >= zoneW || ry >= zoneH) return 0;
++  return zoneGrid[ry * zoneW + rx];
++};
++
++// ---------- Terrain ----------
++const STEP = 8, LOAD_RADIUS = 2, UNLOAD_RADIUS = 3;
++const terrain = new Map();
++const terrainGroup = new THREE.Group();
++scene.add(terrainGroup);
++const terrainMat = new THREE.MeshLambertMaterial({ vertexColors: true });
++let loadingCells = 0;
++let showBorders = true;
++
++const cSand = new THREE.Color(0xc9b98a), cGrass = new THREE.Color(0x5f7d3a), cGrassDry = new THREE.Color(0x9a8a4c),
++      cRock = new THREE.Color(0x77716a), cSnow = new THREE.Color(0xe8ecef), cBorder = new THREE.Color(0xf0c060), cSea = new THREE.Color(0x4f6a55);
++
++async function loadCell(cx, cy) {
++  const key = `${cx}_${cy}`;
++  terrain.set(key, null);
++  loadingCells++;
++  try {
++    const res = await fetch(`/api/terrain?cx=${cx}&cy=${cy}&step=${STEP}`);
++    if (!res.ok) return;
++    const heights = new Float32Array(await res.arrayBuffer());
++    if (!terrain.has(key)) return;
++    const mesh = buildCell(cx, cy, heights);
++    if (mesh) { terrainGroup.add(mesh); terrain.set(key, mesh); }
++  } catch (e) {
++    terrain.delete(key);
++  } finally {
++    loadingCells--;
++  }
++}
++
++function buildCell(cx, cy, h) {
++  const n = info.cellSize / STEP + 1;
++  const baseX = cx * info.cellSize, baseY = cy * info.cellSize;
++  const pos = new Float32Array(n * n * 3);
++  const col = new Float32Array(n * n * 3);
++  let any = false;
++  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
++    const k = j * n + i, x = baseX + i * STEP, y = baseY + j * STEP;
++    let z = h[k];
++    if (Number.isNaN(z)) z = info.oceanLevel - 40; else any = true;
++    pos[k * 3] = x; pos[k * 3 + 1] = z; pos[k * 3 + 2] = -y;
++  }
++  if (!any) return null;
++  const idx = [];
++  for (let j = 0; j < n - 1; j++) for (let i = 0; i < n - 1; i++) {
++    const a = j * n + i, b = a + 1, c = a + n, d = c + 1;
++    if (Number.isNaN(h[a]) || Number.isNaN(h[b]) || Number.isNaN(h[c]) || Number.isNaN(h[d])) continue;
++    idx.push(a, b, c, b, d, c);   // counter-clockwise seen from above, so the faces point up
++  }
++  const geo = new THREE.BufferGeometry();
++  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
++  geo.setIndex(idx);
++  geo.computeVertexNormals();
++  const nrm = geo.getAttribute('normal');
++  const c = new THREE.Color();
++  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
++    const k = j * n + i, x = baseX + i * STEP, y = baseY + j * STEP, z = pos[k * 3 + 1];
++    const up = nrm.getY(k), above = z - info.oceanLevel;
++    if (above < 0) c.copy(cSea);
++    else if (above < 3) c.copy(cSand);
++    else {
++      c.copy(cGrass).lerp(cGrassDry, Math.min(1, Math.max(0, (above - 40) / 260)));
++      if (up < 0.8) c.lerp(cRock, Math.min(1, (0.8 - up) / 0.25));
++      if (above > 700) c.lerp(cSnow, Math.min(1, (above - 700) / 200));
++    }
++    const zk = zoneAt(x, y);
++    if (zk) { const t = ((zk * 2654435761) >>> 0) / 4294967296; c.offsetHSL((t - 0.5) * 0.04, 0, (t - 0.5) * 0.05); }
++    if (showBorders && zk && (zoneAt(x + STEP, y) !== zk || zoneAt(x, y + STEP) !== zk || zoneAt(x - STEP, y) !== zk || zoneAt(x, y - STEP) !== zk)) c.copy(cBorder);
++    col[k * 3] = c.r; col[k * 3 + 1] = c.g; col[k * 3 + 2] = c.b;
++  }
++  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
++  const mesh = new THREE.Mesh(geo, terrainMat);
++  mesh.userData.cell = [cx, cy];
++  return mesh;
++}
++
++function updateTerrain() {
++  if (!info) return;
++  const gx = camera.position.x, gy = -camera.position.z;
++  const ccx = Math.floor(gx / info.cellSize), ccy = Math.floor(gy / info.cellSize);
++  for (const [key, mesh] of terrain) {
++    const [x, y] = key.split('_').map(Number);
++    if (Math.abs(x - ccx) > UNLOAD_RADIUS || Math.abs(y - ccy) > UNLOAD_RADIUS) {
++      if (mesh) { terrainGroup.remove(mesh); mesh.geometry.dispose(); }
++      terrain.delete(key);
++    }
++  }
++  const wanted = [];
++  for (let dy = -LOAD_RADIUS; dy <= LOAD_RADIUS; dy++) for (let dx = -LOAD_RADIUS; dx <= LOAD_RADIUS; dx++) {
++    const x = ccx + dx, y = ccy + dy;
++    if (x < 0 || y < 0 || x >= info.cellX || y >= info.cellY || terrain.has(`${x}_${y}`)) continue;
++    wanted.push([dx * dx + dy * dy, x, y]);
++  }
++  wanted.sort((a, b) => a[0] - b[0]);
++  for (const [, x, y] of wanted.slice(0, Math.max(0, 3 - loadingCells))) loadCell(x, y);
++}
++
++function rebuildTerrainColors() {
++  for (const [key, mesh] of terrain) {
++    if (!mesh) continue;
++    terrainGroup.remove(mesh); mesh.geometry.dispose(); terrain.delete(key);
++  }
++}
++
++// ---------- Water ----------
++const water = new THREE.Mesh(new THREE.PlaneGeometry(8000, 8000),
++  new THREE.MeshLambertMaterial({ color: 0x2d6f9e, transparent: true, opacity: 0.55, depthWrite: false }));
++water.rotation.x = -Math.PI / 2;
++scene.add(water);
++
++// ---------- Spawns (instanced cubes) ----------
++// NPC cube with a small "nose" on its front (local -Z) so you can see which way it faces
++const npcBody = new THREE.BoxGeometry(1.2, 2.0, 1.2); npcBody.translate(0, 1.0, 0);
++const npcNose = new THREE.BoxGeometry(0.5, 0.35, 0.5); npcNose.translate(0, 1.55, -0.8);
++const npcGeo = mergeGeometries([npcBody, npcNose]);
++const doodadBody = new THREE.BoxGeometry(0.9, 0.9, 0.9); doodadBody.translate(0, 0.45, 0);
++const doodadNose = new THREE.BoxGeometry(0.3, 0.25, 0.3); doodadNose.translate(0, 0.6, -0.55);
++const doodadGeo = mergeGeometries([doodadBody, doodadNose]);
++const playerGeo = new THREE.BoxGeometry(1.0, 2.3, 1.0); playerGeo.translate(0, 1.15, 0);
++const layers = {};   // kind -> { mesh, items }
++let spawnData = { npcs: [], doodads: [], npcTotal: 0, doodadTotal: 0 };
++let players = [];
++const playerMeshes = new THREE.Group();
++scene.add(playerMeshes);
++const dummy = new THREE.Object3D();
++
++const spawnKey = s => `${s.type}:${s.id}:${s.unitId}`;
++function filterOn(kind) {
++  return { enemy: $('fEnemy'), guard: $('fGuard'), friendly: $('fFriendly'), doodad: $('fDoodad'), removedNpc: $('fRemoved'), removedDoodad: $('fRemoved') }[kind].checked;
++}
++
++function rebuildSpawns() {
++  for (const k of Object.keys(layers)) { scene.remove(layers[k].mesh); layers[k].mesh.dispose(); delete layers[k]; }
++  const groups = { enemy: [], guard: [], friendly: [], doodad: [], removedNpc: [], removedDoodad: [] };
++  for (const s of spawnData.npcs) (s.removed ? groups.removedNpc : (groups[s.kind] || groups.friendly)).push(s);
++  for (const s of spawnData.doodads) (s.removed ? groups.removedDoodad : groups.doodad).push(s);
++  let shown = 0;
++  for (const [kind, items] of Object.entries(groups)) {
++    if (!items.length || !filterOn(kind)) continue;
++    const isRemoved = kind.startsWith('removed');
++    const mat = new THREE.MeshLambertMaterial({ color: isRemoved ? COLORS.removed : COLORS[kind], transparent: isRemoved, opacity: isRemoved ? 0.45 : 1 });
++    const mesh = new THREE.InstancedMesh(kind === 'doodad' || kind === 'removedDoodad' ? doodadGeo : npcGeo, mat, items.length);
++    items.forEach((s, i) => {
++      // hide the cube being dragged; the gizmo proxy shows it instead
++      if (dragging && selected && spawnKey(s) === spawnKey(selected.data)) { dummy.scale.set(0, 0, 0); }
++      else dummy.scale.setScalar(s.scale || 1);   // size set in the editor
++      dummy.position.copy(toThree(s.x, s.y, s.z));
++      dummy.rotation.set(0, s.yaw * Math.PI / 180, 0);
++      dummy.updateMatrix();
++      mesh.setMatrixAt(i, dummy.matrix);
++    });
++    dummy.scale.set(1, 1, 1);
++    mesh.instanceMatrix.needsUpdate = true;
++    mesh.computeBoundingSphere();
++    mesh.userData.kind = kind;
++    scene.add(mesh);
++    layers[kind] = { mesh, items };
++    shown += items.length;
++  }
++  $('sSpawns').textContent = `${shown.toLocaleString()} shown · ${spawnData.npcTotal.toLocaleString()} NPC + ${spawnData.doodadTotal.toLocaleString()} object spawns in the world`;
++  rebuildModels();
++  refreshSelectionVisuals();
++}
++
++// ---------- Object shapes (real models from the game files, plain colour) ----------
++const MODEL_RANGE = 250;   // metres from the camera
++const modelCache = new Map();   // "templateId:phase" -> BufferGeometry, null (no model) or undefined (loading)
++const modelMat = new THREE.MeshLambertMaterial({ color: 0x9cc4f2, side: THREE.DoubleSide });
++const modelMatRemoved = new THREE.MeshLambertMaterial({ color: COLORS.removed, side: THREE.DoubleSide, transparent: true, opacity: 0.35 });
++const modelLayers = [];   // { mesh, items }
++const modelKey = (id, phase) => `${id}:${phase || 0}`;
++let modelRebuildTimer = 0;
++
++/** The shape of a template at a build stage if already loaded; starts loading it otherwise. */
++function modelGeo(id, phase) {
++  const k = modelKey(id, phase);
++  if (modelCache.has(k)) return modelCache.get(k) || null;
++  modelCache.set(k, undefined);
++  fetch(`/api/model?id=${id}&phase=${phase || 0}`)
++    .then(r => r.ok ? r.json() : null)
++    .then(m => {
++      if (!m) { modelCache.set(k, null); return; }
++      // game (x east, y north, z up) -> three (x, z up, -y)
++      const src = m.positions, pos = new Float32Array(src.length);
++      for (let i = 0; i < src.length; i += 3) { pos[i] = src[i]; pos[i + 1] = src[i + 2]; pos[i + 2] = -src[i + 1]; }
++      const g = new THREE.BufferGeometry();
++      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
++      g.setIndex(m.indices);
++      g.computeVertexNormals();
++      g.computeBoundingBox();
++      g.computeBoundingSphere();
++      modelCache.set(k, g);
++      clearTimeout(modelRebuildTimer);
++      modelRebuildTimer = setTimeout(() => { rebuildModels(); refreshSelectionVisuals(); if (placing) refreshPlaceGhost(); }, 60);
++    })
++    .catch(() => modelCache.set(k, null));
++  return null;
++}
++
++function rebuildModels() {
++  for (const l of modelLayers) { scene.remove(l.mesh); l.mesh.dispose(); }
++  modelLayers.length = 0;
++  if (!$('fModels').checked) return;
++  const cx = camera.position.x, cz = camera.position.z;
++  const groups = new Map();   // "key|removed" -> { geo, removed, items }
++  for (const s of spawnData.doodads) {
++    if (s.removed ? !$('fRemoved').checked : !$('fDoodad').checked) continue;
++    const p = toThree(s.x, s.y, s.z);
++    if (Math.hypot(p.x - cx, p.z - cz) > MODEL_RANGE) continue;
++    const geo = modelGeo(s.unitId, s.phase);
++    if (!geo) continue;
++    const gk = `${modelKey(s.unitId, s.phase)}|${s.removed ? 1 : 0}`;
++    if (!groups.has(gk)) groups.set(gk, { geo, removed: s.removed, items: [] });
++    groups.get(gk).items.push(s);
++  }
++  for (const { geo, removed, items } of groups.values()) {
++    const mesh = new THREE.InstancedMesh(geo, removed ? modelMatRemoved : modelMat, items.length);
++    items.forEach((s, i) => {
++      if (dragging && selected && spawnKey(s) === spawnKey(selected.data)) dummy.scale.set(0, 0, 0);
++      else dummy.scale.setScalar(s.scale || 1);
++      dummy.position.copy(toThree(s.x, s.y, s.z));
++      dummy.rotation.set(0, s.yaw * Math.PI / 180, 0);
++      dummy.updateMatrix();
++      mesh.setMatrixAt(i, dummy.matrix);
++    });
++    dummy.scale.set(1, 1, 1);
++    mesh.instanceMatrix.needsUpdate = true;
++    mesh.computeBoundingSphere();
++    mesh.userData.modelItems = items;
++    scene.add(mesh);
++    modelLayers.push({ mesh, items });
++  }
++}
++
++/** Replace one spawn's data (after an edit) everywhere the page keeps it. */
++function updateSpawnLocal(s) {
++  const list = s.type === 'npc' ? spawnData.npcs : spawnData.doodads;
++  const i = list.findIndex(o => spawnKey(o) === spawnKey(s));
++  if (i >= 0) list[i] = s; else list.push(s);
++  if (selected && spawnKey(selected.data) === spawnKey(s)) selected.data = s;
++  rebuildSpawns();
++  if (selected) showSelection();
++}
++
++let lastSpawnFetch = { x: 1e9, y: 1e9, at: 0, r: 0 };
++async function updateSpawns(force) {
++  if (dragging) return;
++  const gx = camera.position.x, gy = -camera.position.z, r = +$('radius').value;
++  const moved = Math.hypot(gx - lastSpawnFetch.x, gy - lastSpawnFetch.y);
++  if (!force && moved < r * 0.25 && performance.now() - lastSpawnFetch.at < 8000 && r === lastSpawnFetch.r) return;
++  lastSpawnFetch = { x: gx, y: gy, at: performance.now(), r };
++  try {
++    const res = await fetch(`/api/spawns?x=${gx.toFixed(1)}&y=${gy.toFixed(1)}&r=${r}`);
++    if (!res.ok || dragging) return;
++    spawnData = await res.json();
++    // keep the selection pointing at fresh data
++    if (selected && selected.type !== 'player') {
++      const list = selected.type === 'npc' ? spawnData.npcs : spawnData.doodads;
++      const fresh = list.find(o => spawnKey(o) === spawnKey(selected.data));
++      if (fresh) selected.data = fresh;
++    }
++    rebuildSpawns();
++    if (selected) showSelection(true);
++  } catch { /* server busy or restarting */ }
++}
++
++async function updatePlayers() {
++  try {
++    const res = await fetch('/api/players');
++    if (!res.ok) return;
++    players = await res.json();
++  } catch { return; }
++  while (playerMeshes.children.length) playerMeshes.remove(playerMeshes.children[0]);
++  const box = $('players');
++  box.innerHTML = '';
++  if (!players.length) box.innerHTML = '<span class="muted small">Nobody online</span>';
++  for (const p of players) {
++    const m = new THREE.Mesh(playerGeo, new THREE.MeshLambertMaterial({ color: COLORS.player }));
++    m.position.copy(toThree(p.x, p.y, p.z));
++    m.rotation.y = p.yaw * Math.PI / 180;
++    m.userData.player = p;
++    m.visible = $('fPlayer').checked;
++    playerMeshes.add(m);
++    const row = document.createElement('div');
++    row.innerHTML = `<span>${escapeHtml(p.name)}${p.isGm ? ' <span class="muted">(GM)</span>' : ''}</span><span class="muted">Lv ${p.level}</span>`;
++    row.onclick = () => flyTo(p.x, p.y, p.z);
++    box.appendChild(row);
++  }
++}
++
++// ---------- Selection + gizmo ----------
++let selected = null;        // { type: 'npc'|'doodad'|'player', data }
++let dragging = false;
++const selBox = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0xf6e3a8, wireframe: true }));
++selBox.visible = false;
++scene.add(selBox);
++
++// What you drag: a copy of the selected cube that the move/rotate gizmo is attached to
++const proxy = new THREE.Mesh(npcGeo, new THREE.MeshLambertMaterial({ color: 0xf6e3a8 }));
++// Yaw first: with three's default XYZ order a heading past ±90° reads back as x=z=180°, y folded into ±90°,
++// so the rotate gizmo flipped between 90 and -90 instead of going the whole way round
++proxy.rotation.order = 'YXZ';
++proxy.visible = false;
++scene.add(proxy);
++const gizmo = new TransformControls(camera, renderer.domElement);
++gizmo.setSize(0.9);
++gizmo.visible = false;
++gizmo.enabled = false;
++scene.add(gizmo);
++let gizmoMode = null;       // 'translate' | 'rotate' | null
++
++function setGizmoMode(mode) {
++  const editable = selected && selected.type !== 'player' && !selected.data.removed;
++  gizmoMode = editable ? mode : null;
++  if (gizmoMode) {
++    gizmo.attach(proxy);
++    gizmo.setMode(gizmoMode);
++    gizmo.setSpace(gizmoMode === 'rotate' ? 'local' : 'world');
++    gizmo.showX = gizmoMode === 'translate';
++    gizmo.showZ = gizmoMode === 'translate';
++    gizmo.showY = true;
++    gizmo.visible = true;
++    gizmo.enabled = true;
++  } else {
++    gizmo.detach();
++    gizmo.visible = false;
++    gizmo.enabled = false;
++  }
++  $('moveBtn').classList.toggle('active', gizmoMode === 'translate');
++  $('rotateBtn').classList.toggle('active', gizmoMode === 'rotate');
++}
++
++function placeProxyAtSelection() {
++  if (!selected || selected.type === 'player') { proxy.visible = false; return; }
++  const d = selected.data;
++  proxy.geometry = selected.type === 'doodad' ? (modelGeo(d.unitId, d.phase) || doodadGeo) : npcGeo;
++  proxy.position.copy(toThree(d.x, d.y, d.z));
++  proxy.rotation.set(0, d.yaw * Math.PI / 180, 0);
++  proxy.visible = dragging;
++}
++
++function refreshSelectionVisuals() {
++  if (!selected) { selBox.visible = false; proxy.visible = false; return; }
++  const d = selected.data, isDoodad = selected.type === 'doodad', isPlayer = selected.type === 'player';
++  const k = isPlayer ? 1 : (d.scale || 1);
++  // Objects with a known shape: the box hugs the shape; otherwise a box around the marker cube
++  const geo = isDoodad ? modelGeo(d.unitId, d.phase) : null;
++  const bb = geo?.boundingBox;
++  const size = bb
++    ? [bb.max.x - bb.min.x, bb.max.y - bb.min.y, bb.max.z - bb.min.z].map(v => Math.max(0.3, v) * k + 0.2)
++    : (isDoodad ? [1.4, 1.4, 1.6] : isPlayer ? [1.5, 2.8, 1.5] : [1.8, 2.6, 2.0]).map(v => v * k);
++  proxy.scale.setScalar(k);
++  selBox.scale.set(...size);
++  if (dragging) {
++    selBox.position.copy(proxy.position);
++    selBox.rotation.copy(proxy.rotation);
++  } else {
++    selBox.position.copy(toThree(d.x, d.y, d.z));
++    selBox.rotation.set(0, (d.yaw || 0) * Math.PI / 180, 0, 'YXZ');
++    placeProxyAtSelection();
++  }
++  if (bb) {
++    // centre of the shape, turned with the object
++    const c = new THREE.Vector3().addVectors(bb.min, bb.max).multiplyScalar(0.5 * k).applyEuler(new THREE.Euler(0, selBox.rotation.y, 0));
++    selBox.position.add(c);
++  } else {
++    selBox.position.y += size[1] / 2 - 0.15;
++  }
++  selBox.visible = true;
++}
++
++const kindText = { enemy: 'Enemy (hostile to everyone)', guard: 'Faction guard (hostile to one side)', friendly: 'Friendly NPC', doodad: 'World object', player: 'Player' };
++function showSelection(keepFields) {
++  $('selNone').style.display = selected ? 'none' : '';
++  $('sel').style.display = selected ? '' : 'none';
++  if (!selected) return;
++  const { type, data } = selected;
++  $('selTitle').textContent = data.name;
++  $('selKind').textContent = type === 'player' ? kindText.player : kindText[data.kind] || type;
++  const editable = type !== 'player';
++  $('editBox').style.display = editable ? '' : 'none';
++  $('removedNote').style.display = data.removed ? 'block' : 'none';
++  $('addedNote').style.display = data.added ? 'block' : 'none';
++  if (editable && !(keepFields && document.activeElement?.id === 'eResp')) $('eResp').value = data.respawnOverride || '';
++  $('respHint').textContent = editable ? `Empty or 0 = the game's own time (${data.respawnDefault || '?'})` : '';
++  $('respBox').style.display = type === 'npc' ? '' : 'none';   // objects come back on their own game-data timer
++  $('deleteBtn').style.display = editable && !data.removed ? '' : 'none';
++  $('restoreBtn').style.display = editable && data.removed ? '' : 'none';
++  for (const id of ['applyBtn', 'snapBtn', 'moveBtn', 'rotateBtn', 'respBtn', 'eResp', 'eScale', 'scaleBtn', 'scaleDown', 'scaleUp', 'scaleReset']) $(id).disabled = !!data.removed;
++  if (editable && !(keepFields && document.activeElement?.id === 'eScale')) $('eScale').value = data.scale ?? 1;
++  const focused = ['eX', 'eY', 'eZ', 'eYaw'].includes(document.activeElement?.id);
++  if (editable && !(keepFields && focused)) {
++    $('eX').value = data.x; $('eY').value = data.y; $('eZ').value = data.z; $('eYaw').value = data.yaw;
++  }
++  const zk = zoneAt(data.x, data.y);
++  // "twins": other spawn points of the same NPC on exactly the same spot; the server moves/removes them together
++  const twins = type === 'npc'
++    ? spawnData.npcs.filter(o => o.unitId === data.unitId && o.id !== data.id && o.x === data.x && o.y === data.y && o.z === data.z).map(o => `#${o.id}`)
++    : [];
++  const rows = type === 'player'
++    ? [['Level', data.level], ['X', data.x], ['Y', data.y], ['Z', data.z], ['Heading', `${data.yaw}°`], ['Zone', zoneNames[zk] || zk]]
++    : [['Template', data.unitId], ['Spawn point', `#${data.id}`], ...(twins.length ? [['Same spot', `${twins.join(', ')} (edited together)`]] : []),
++       ...(type === 'npc' ? [['Level', data.level]] : []),
++       ...((data.scale ?? 1) !== 1 ? [['Size', `${data.scale}× (set in editor)`]] : []),
++       ['Respawns', data.respawnOverride ? `${data.respawnOverride} s (set in editor)` : type === 'npc' ? `${data.respawnDefault} (game)` : data.respawnDefault], ['Count', data.count], ['Up now', data.alive ? 'yes' : 'no (or nobody near)'], ['Zone', zoneNames[zk] || zk]];
++  $('selInfo').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(String(v))}</dd>`).join('');
++}
++
++function select(type, data) {
++  selected = data ? { type, data } : null;
++  setGizmoMode(selected && type !== 'player' && !data.removed ? (gizmoMode || 'translate') : null);
++  refreshSelectionVisuals();
++  showSelection();
++}
++
++gizmo.addEventListener('dragging-changed', e => {
++  dragging = e.value;
++  if (dragging) {
++    proxy.visible = true;
++    rebuildSpawns();                 // hides the real cube while you drag
++  } else {
++    proxy.visible = false;
++    commitProxy();
++  }
++});
++gizmo.addEventListener('objectChange', () => {
++  if (gizmoMode === 'rotate') {
++    // yaw only, read as a full turn from the gizmo's rotation
++    const e = new THREE.Euler().setFromQuaternion(proxy.quaternion, 'YXZ');
++    proxy.rotation.set(0, e.y, 0, 'YXZ');
++  }
++  refreshSelectionVisuals();
++  // live numbers while dragging
++  const p = proxy.position;
++  $('eX').value = p.x.toFixed(2); $('eY').value = (-p.z).toFixed(2); $('eZ').value = p.y.toFixed(2);
++  $('eYaw').value = (THREE.MathUtils.radToDeg(proxy.rotation.y)).toFixed(1);
++});
++
++async function commitProxy() {
++  if (!selected || selected.type === 'player') return;
++  const p = proxy.position;
++  let x = +p.x.toFixed(2), y = +(-p.z).toFixed(2), z = +p.y.toFixed(2);
++  const yaw = normYaw(THREE.MathUtils.radToDeg(proxy.rotation.y));
++  if (gizmoMode === 'translate' && $('autoSnap').checked) z = await groundOr(x, y, z);
++  await moveSpawn(selected.data, { x, y, z, yaw }, true);
++}
++
++// ---------- Edits (live in game) with undo / redo ----------
++const undoStack = [], redoStack = [];
++let unsaved = 0, saveBlocked = null;
++
++async function api(path, body) {
++  const res = await fetch(path, {
++    method: 'POST',
++    headers: { 'Content-Type': 'application/json', 'X-World-Editor': '1' },
++    body: JSON.stringify(body),
++  });
++  if (!res.ok) throw new Error(await res.text());
++  const result = await res.json();
++  if (!result.ok) throw new Error(result.message);
++  return result.spawn;
++}
++
++const pose = s => ({ x: s.x, y: s.y, z: s.z, yaw: s.yaw });
++const ref = s => ({ type: s.type, id: s.id, unitId: s.unitId });
++
++async function moveSpawn(spawn, to, record) {
++  const before = pose(spawn);
++  try {
++    const updated = await api('/api/edit/move', { ...ref(spawn), ...to });
++    if (record) pushUndo({ op: 'move', ref: ref(spawn), name: spawn.name, before, after: pose(updated) });
++    noteChange(updated);
++    updateSpawnLocal(updated);
++    updateSpawns(true);   // twins on the same spot move too; show the server's view
++    return updated;
++  } catch (e) {
++    toast(`Couldn't move it: ${e.message}`, true);
++    rebuildSpawns(); refreshSelectionVisuals(); showSelection();
++  }
++}
++
++async function setRemoved(spawn, removed, record) {
++  try {
++    const updated = await api(removed ? '/api/edit/remove' : '/api/edit/restore', ref(spawn));
++    if (record) pushUndo({ op: removed ? 'remove' : 'restore', ref: ref(spawn), name: spawn.name });
++    noteChange(updated);
++    updateSpawnLocal(updated);
++    updateSpawns(true);
++    if (selected && spawnKey(selected.data) === spawnKey(updated)) select(selected.type, updated);
++    toast(`${removed ? 'Removed' : 'Restored'} ${spawn.name}`);
++  } catch (e) {
++    toast(`Couldn't ${removed ? 'remove' : 'restore'} it: ${e.message}`, true);
++  }
++}
++
++function pushUndo(entry) { undoStack.push(entry); redoStack.length = 0; updateUndoButtons(); }
++function noteChange() { refreshStatus(); }
++async function refreshStatus() {
++  try {
++    const st = await (await fetch('/api/edit/status')).json();
++    unsaved = st.unsaved;
++    saveBlocked = st.loadError;
++    if (st.loadError && !refreshStatus.warned) { refreshStatus.warned = true; toast(st.loadError, true); }
++    if (st.unmatched && !refreshStatus.warnedUnmatched) {
++      refreshStatus.warnedUnmatched = true;
++      toast(`${st.unmatched} saved change(s) could not be applied at startup (see the server log). They are kept in the file.`, true);
++    }
++    $('changes').dataset.saved = st.saved;
++  } catch { /* server busy */ }
++  updateUndoButtons();
++}
++function updateUndoButtons() {
++  $('undoBtn').disabled = !undoStack.length;
++  $('redoBtn').disabled = !redoStack.length;
++  $('undoBtn').title = undoStack.length ? `Undo: ${describe(undoStack.at(-1))} (Ctrl+Z)` : 'Ctrl+Z';
++  $('redoBtn').title = redoStack.length ? `Redo: ${describe(redoStack.at(-1))} (Ctrl+Y)` : 'Ctrl+Y';
++  const saved = +($('changes').dataset.saved || 0);
++  $('changes').textContent = unsaved
++    ? `${unsaved} spawn point${unsaved > 1 ? 's' : ''} changed, not saved`
++    : saved ? `all saved (${saved} in the editor file)` : 'no changes yet';
++  $('changes').classList.toggle('unsaved', unsaved > 0);
++  $('saveBtn').disabled = !unsaved || !!saveBlocked;
++  $('saveBtn').title = saveBlocked || 'Ctrl+S';
++}
++const describe = e => `${e.op} ${e.name}`;
++
++async function save() {
++  if (!unsaved || saveBlocked) return;
++  try {
++    const res = await fetch('/api/edit/save', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-World-Editor': '1' }, body: '{}' });
++    if (!res.ok) throw new Error(await res.text());
++    const r = await res.json();
++    if (!r.ok) throw new Error(r.message);
++    toast(`Saved: ${r.changed} changed + ${r.added} added spawn points${r.backup ? ' (old file backed up)' : ''}`);
++  } catch (e) {
++    toast(`Couldn't save: ${e.message}`, true);
++  }
++  refreshStatus();
++}
++
++async function setRespawn(spawn, seconds, record) {
++  const before = spawn.respawnOverride || 0;
++  try {
++    const updated = await api('/api/edit/respawn', { ...ref(spawn), seconds });
++    if (record) pushUndo({ op: 'respawn', ref: ref(spawn), name: spawn.name, before, after: seconds });
++    noteChange(updated);
++    updateSpawnLocal(updated);
++    updateSpawns(true);
++    toast(seconds ? `${spawn.name} respawns after ${seconds} s` : `${spawn.name} uses the game's respawn time`);
++  } catch (e) {
++    toast(`Couldn't set the respawn time: ${e.message}`, true);
++  }
++}
++async function setScale(spawn, scale, record) {
++  const before = spawn.scale ?? 1;
++  try {
++    const updated = await api('/api/edit/scale', { ...ref(spawn), scale });
++    if (record) pushUndo({ op: 'size', ref: ref(spawn), name: spawn.name, before, after: scale });
++    noteChange(updated);
++    updateSpawnLocal(updated);
++    updateSpawns(true);
++    if (selected && spawnKey(selected.data) === spawnKey(updated)) { selected.data = updated; refreshSelectionVisuals(); showSelection(true); }
++    toast(`${spawn.name}: size ${scale}×`);
++  } catch (e) {
++    toast(`Couldn't set the size: ${e.message}`, true);
++  }
++}
++const cleanScale = v => Math.round(Math.min(10, Math.max(0.1, v)) * 100) / 100;
++function applyScale(value) {
++  if (!selected || selected.type === 'player' || selected.data.removed) return;
++  const v = value ?? +$('eScale').value;
++  if (!Number.isFinite(v) || v < 0.1 || v > 10) { toast('Size must be from 0.1 to 10 (1 = normal)', true); return; }
++  const scale = cleanScale(v);
++  if (scale === (selected.data.scale ?? 1)) return;
++  setScale(selected.data, scale, true);
++}
++function stepScale(dir) {
++  if (!selected || selected.type === 'player' || selected.data.removed) return;
++  const cur = selected.data.scale ?? 1;
++  // 0.1 steps around normal size, bigger steps for big things
++  const step = cur >= 3 ? 0.5 : cur >= 1.5 ? 0.25 : 0.1;
++  applyScale(cleanScale(cur + dir * step));
++}
++
++function applyRespawn() {
++  if (!selected || selected.type === 'player' || selected.data.removed) return;
++  const v = $('eResp').value.trim(), seconds = v === '' ? 0 : Math.round(+v);
++  if (!Number.isFinite(seconds) || seconds < 0 || seconds > 604800) { toast('Respawn must be 0 to 604800 seconds (a week)', true); return; }
++  if (seconds === (selected.data.respawnOverride || 0)) return;
++  setRespawn(selected.data, seconds, true);
++}
++
++// ---------- Placing new spawn points ----------
++let placeType = 'npc', placing = null;   // placing: the template being placed
++const placeGhost = new THREE.Mesh(npcGeo, new THREE.MeshLambertMaterial({ color: 0xf6e3a8, transparent: true, opacity: 0.6 }));
++placeGhost.visible = false;
++scene.add(placeGhost);
++
++function setPlaceType(t) {
++  placeType = t;
++  $('tNpc').classList.toggle('active', t === 'npc');
++  $('tDoodad').classList.toggle('active', t === 'doodad');
++  stopPlacing();
++  runSearch();
++}
++let searchTimer = 0, searchSeq = 0;
++function runSearch() {
++  clearTimeout(searchTimer);
++  searchTimer = setTimeout(async () => {
++    const q = $('search').value.trim(), seq = ++searchSeq, box = $('results');
++    if (!q) { box.innerHTML = ''; return; }
++    try {
++      const list = await (await fetch(`/api/templates?type=${placeType}&q=${encodeURIComponent(q)}`)).json();
++      if (seq !== searchSeq) return;
++      box.innerHTML = list.length ? '' : '<span class="muted small">Nothing found</span>';
++      for (const t of list) {
++        const row = document.createElement('div');
++        const bits = [`#${t.id}`, t.type === 'npc' ? `Lv ${t.level}` : null, t.type === 'npc' ? t.kind : null, t.inWorld ? `${t.inWorld} in world` : 'not in world yet'].filter(Boolean);
++        row.innerHTML = `<div>${escapeHtml(t.name)}</div><div class="sub">${escapeHtml(bits.join(' · '))}</div>`;
++        if (!t.placeable) { row.className = 'off'; row.title = 'This NPC has no spawn data in the game files, so it can\'t be given a spawn point'; }
++        else row.onclick = () => startPlacing(t, row);
++        if (placing && placing.id === t.id && placing.type === t.type) row.classList.add('on');
++        box.appendChild(row);
++      }
++    } catch { box.innerHTML = '<span class="muted small">Search failed</span>'; }
++  }, 200);
++}
++/** The placement preview: the object's real shape once it has loaded, the marker cube until then. */
++function refreshPlaceGhost() {
++  if (!placing) return;
++  placeGhost.geometry = placing.type === 'doodad' ? (modelGeo(placing.id, 0) || doodadGeo) : npcGeo;
++}
++function startPlacing(t, row) {
++  placing = t;
++  for (const r of $('results').children) r.classList.remove('on');
++  row?.classList.add('on');
++  refreshPlaceGhost();
++  $('placing').style.display = 'block';
++  $('placing').textContent = `Placing ${t.name}: click the ground. Shift+click to place more. Esc to stop.`;
++  select(null, null);
++}
++function stopPlacing() {
++  placing = null;
++  placeGhost.visible = false;
++  $('placing').style.display = 'none';
++  for (const r of $('results').children) r.classList.remove('on');
++}
++/** Ground point under the mouse (from the terrain shown on screen), in game coordinates. */
++function groundUnder(clientX, clientY) {
++  const rect = renderer.domElement.getBoundingClientRect();
++  const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
++  raycaster.setFromCamera(ndc, camera);
++  const hit = raycaster.intersectObjects(terrainGroup.children, false)[0];
++  return hit ? hit.point : null;
++}
++/** Yaw that makes a new spawn face the camera. */
++function yawTowardCamera(p) {
++  const dx = camera.position.x - p.x, dz = camera.position.z - p.z;
++  return normYaw(THREE.MathUtils.radToDeg(Math.atan2(-dx, -dz)));
++}
++async function placeAt(clientX, clientY, keepPlacing) {
++  const p = groundUnder(clientX, clientY);
++  if (!p) { toast('Click on the ground to place it', true); return; }
++  const t = placing;
++  const x = +p.x.toFixed(2), y = +(-p.z).toFixed(2);
++  const z = await groundOr(x, y, +p.y.toFixed(2));
++  const yaw = yawTowardCamera(p);
++  try {
++    const res = await fetch('/api/edit/place', {
++      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-World-Editor': '1' },
++      body: JSON.stringify({ type: t.type, unitId: t.id, x, y, z, yaw }),
++    });
++    if (!res.ok) throw new Error(await res.text());
++    const r = await res.json();
++    if (!r.ok) throw new Error(r.message);
++    const s = r.spawn;
++    pushUndo({ op: 'place', ref: ref(s), name: s.name });
++    noteChange(s);
++    updateSpawnLocal(s);
++    updateSpawns(true);
++    toast(`Placed ${s.name}${s.type === 'npc' ? ' (it appears when a player is near)' : ''}`);
++    if (!keepPlacing) { stopPlacing(); select(s.type, s); }
++  } catch (e) {
++    toast(`Couldn't place it: ${e.message}`, true);
++  }
++}
++const findLocal = r => (r.type === 'npc' ? spawnData.npcs : spawnData.doodads).find(o => o.id === r.id && o.unitId === r.unitId)
++  || { ...r, name: '', x: 0, y: 0, z: 0, yaw: 0 };
++
++async function undo() {
++  const e = undoStack.pop(); if (!e) return;
++  if (e.op === 'move') await moveSpawn({ ...findLocal(e.ref), ...e.ref }, e.before, false);
++  else if (e.op === 'respawn') await setRespawn({ ...findLocal(e.ref), ...e.ref, name: e.name }, e.before, false);
++  else if (e.op === 'size') await setScale({ ...findLocal(e.ref), ...e.ref, name: e.name }, e.before, false);
++  else if (e.op === 'place') await setRemoved({ ...findLocal(e.ref), ...e.ref, name: e.name }, true, false);
++  else await setRemoved({ ...findLocal(e.ref), ...e.ref, name: e.name }, e.op !== 'remove', false);
++  redoStack.push(e); updateUndoButtons(); toast(`Undone: ${describe(e)}`);
++}
++async function redo() {
++  const e = redoStack.pop(); if (!e) return;
++  if (e.op === 'move') await moveSpawn({ ...findLocal(e.ref), ...e.ref }, e.after, false);
++  else if (e.op === 'respawn') await setRespawn({ ...findLocal(e.ref), ...e.ref, name: e.name }, e.after, false);
++  else if (e.op === 'size') await setScale({ ...findLocal(e.ref), ...e.ref, name: e.name }, e.after, false);
++  else if (e.op === 'place') await setRemoved({ ...findLocal(e.ref), ...e.ref, name: e.name }, false, false);
++  else await setRemoved({ ...findLocal(e.ref), ...e.ref, name: e.name }, e.op === 'remove', false);
++  undoStack.push(e); updateUndoButtons(); toast(`Redone: ${describe(e)}`);
++}
++
++async function groundOr(x, y, fallback) {
++  try {
++    const r = await (await fetch(`/api/ground?x=${x}&y=${y}`)).json();
++    return r.z == null ? fallback : +r.z.toFixed(2);
++  } catch { return fallback; }
++}
++const normYaw = d => { d = ((d + 180) % 360 + 360) % 360 - 180; return +d.toFixed(1); };
++
++async function applyFields() {
++  if (!selected || selected.type === 'player' || selected.data.removed) return;
++  const to = { x: +$('eX').value, y: +$('eY').value, z: +$('eZ').value, yaw: normYaw(+$('eYaw').value) };
++  if (![to.x, to.y, to.z, to.yaw].every(Number.isFinite)) { toast('Those numbers are not valid', true); return; }
++  await moveSpawn(selected.data, to, true);
++}
++async function snapSelection() {
++  if (!selected || selected.type === 'player' || selected.data.removed) return;
++  const d = selected.data;
++  const z = await groundOr(d.x, d.y, null);
++  if (z == null) { toast('No ground data here', true); return; }
++  await moveSpawn(d, { x: d.x, y: d.y, z, yaw: d.yaw }, true);
++}
++function removeSelection() {
++  if (!selected || selected.type === 'player' || selected.data.removed) return;
++  const d = selected.data;
++  if (!confirm(`Remove ${d.name} (spawn point #${d.id})?\n\nIt disappears from the game and stops respawning. Undo or Restore brings it back (and until you Save, so does a server restart).`)) return;
++  setRemoved(d, true, true);
++}
++
++// ---------- Picking ----------
++const raycaster = new THREE.Raycaster();
++function pick(clientX, clientY) {
++  const rect = renderer.domElement.getBoundingClientRect();
++  const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
++  raycaster.setFromCamera(ndc, camera);
++  const targets = [...Object.values(layers).map(l => l.mesh), ...modelLayers.map(l => l.mesh), ...playerMeshes.children.filter(m => m.visible)];
++  const hit = raycaster.intersectObjects(targets, false)[0];
++  if (!hit) return null;
++  if (hit.object.userData.player) return { type: 'player', data: hit.object.userData.player };
++  if (hit.object.userData.modelItems) {
++    const data = hit.object.userData.modelItems[hit.instanceId];
++    return data ? { type: data.type, data } : null;
++  }
++  const layer = layers[hit.object.userData.kind];
++  const data = layer?.items[hit.instanceId];
++  return data ? { type: data.type, data } : null;
++}
++
++// ---------- Fly camera ----------
++const keys = new Set();
++let yaw = 0, pitch = -0.35, speed = 40, looking = false, downAt = null;
++const canvas = renderer.domElement;
++canvas.addEventListener('contextmenu', e => e.preventDefault());
++canvas.addEventListener('pointerdown', e => {
++  if (e.button === 2) { looking = true; canvas.requestPointerLock(); }
++  // clicks on the gizmo handles are for dragging, not selecting
++  if (e.button === 0) downAt = gizmo.axis ? null : [e.clientX, e.clientY];
++});
++window.addEventListener('pointerup', e => {
++  if (e.button === 2 && looking) { looking = false; if (document.pointerLockElement) document.exitPointerLock(); }
++  if (e.button === 0 && downAt) {
++    if (!dragging && Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) < 5 && e.target === canvas) {
++      if (placing) placeAt(e.clientX, e.clientY, e.shiftKey);
++      else {
++        const hit = pick(e.clientX, e.clientY);
++        select(hit?.type, hit?.data);
++      }
++    }
++    downAt = null;
++  }
++});
++document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement) looking = false; });
++window.addEventListener('mousemove', e => {
++  if (looking && document.pointerLockElement === canvas) {
++    yaw -= e.movementX * 0.0025;
++    pitch = Math.max(-1.5, Math.min(1.5, pitch - e.movementY * 0.0025));
++    $('tip').style.display = 'none';
++  } else if (e.target === canvas && placing) {
++    const p = groundUnder(e.clientX, e.clientY);
++    placeGhost.visible = !!p;
++    if (p) { placeGhost.position.copy(p); placeGhost.rotation.set(0, THREE.MathUtils.degToRad(yawTowardCamera(p)), 0); }
++    $('tip').style.display = 'none';
++    canvas.style.cursor = 'crosshair';
++  } else if (e.target === canvas && !dragging) {
++    const hit = gizmo.axis ? null : pick(e.clientX, e.clientY);
++    const tip = $('tip');
++    if (hit) {
++      tip.textContent = `${hit.data.name}${hit.data.level ? ' · Lv ' + hit.data.level : ''}${hit.data.removed ? ' · removed' : ''}`;
++      tip.style.left = (e.clientX + 14) + 'px'; tip.style.top = (e.clientY + 12) + 'px'; tip.style.display = 'block';
++      canvas.style.cursor = 'pointer';
++    } else { tip.style.display = 'none'; canvas.style.cursor = ''; }
++  }
++});
++canvas.addEventListener('wheel', e => {
++  e.preventDefault();
++  speed = Math.max(5, Math.min(600, speed * (e.deltaY < 0 ? 1.2 : 1 / 1.2)));
++}, { passive: false });
++const typing = () => ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
++window.addEventListener('keydown', e => {
++  if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ' && !typing()) { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
++  if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY' && !typing()) { e.preventDefault(); redo(); return; }
++  if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') { e.preventDefault(); save(); return; }
++  if (typing()) {
++    if (e.code === 'Enter' && ['eX', 'eY', 'eZ', 'eYaw'].includes(document.activeElement.id)) applyFields();
++    if (e.code === 'Enter' && document.activeElement.id === 'eResp') applyRespawn();
++    if (e.code === 'Enter' && document.activeElement.id === 'eScale') applyScale();
++    if (e.code === 'Escape' && placing) stopPlacing();
++    if (e.code === 'Escape') document.activeElement.blur();
++    return;
++  }
++  keys.add(e.code);
++  if (e.code === 'KeyF' && selected) focusSelected();
++  if (e.code === 'KeyG') setGizmoMode('translate');
++  if (e.code === 'KeyR') setGizmoMode('rotate');
++  if (e.code === 'BracketLeft') stepScale(-1);
++  if (e.code === 'BracketRight') stepScale(1);
++  if (e.code === 'Delete') removeSelection();
++  if (e.code === 'Escape') { if (placing) stopPlacing(); else select(null, null); }
++});
++window.addEventListener('keyup', e => keys.delete(e.code));
++window.addEventListener('blur', () => keys.clear());
++
++function flyTo(x, y, z) {
++  const target = toThree(x, y, z ?? groundAt(x, y));
++  const back = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw)).multiplyScalar(18);
++  camera.position.copy(target).add(back).add(new THREE.Vector3(0, 10, 0));
++  const d = target.clone().sub(camera.position);
++  yaw = Math.atan2(-d.x, -d.z);
++  pitch = Math.atan2(d.y, Math.hypot(d.x, d.z));
++  updateTerrain();
++  updateSpawns(true);
++}
++function focusSelected() { if (selected) flyTo(selected.data.x, selected.data.y, selected.data.z); }
++function groundAt(x, y) {
++  raycaster.set(new THREE.Vector3(x, 5000, -y), new THREE.Vector3(0, -1, 0));
++  const hit = raycaster.intersectObjects(terrainGroup.children, false)[0];
++  return hit ? hit.point.y : (info?.oceanLevel ?? 100) + 50;
++}
++
++// ---------- UI wiring ----------
++$('goBtn').onclick = async () => {
++  const x = +$('gx').value, y = +$('gy').value;
++  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
++  // the terrain there may not be loaded yet, so ask the server how high the ground is
++  const z = await groundOr(x, y, null);
++  flyTo(x, y, z ?? undefined);
++};
++$('focusBtn').onclick = focusSelected;
++$('copyBtn').onclick = async () => {
++  if (!selected) return;
++  const d = selected.data, cmd = `/move ${Math.round(d.x)} ${Math.round(d.y)} ${Math.round(d.z + 2)}`;
++  try { await navigator.clipboard.writeText(cmd); toast(`Copied: ${cmd}`); } catch { toast(cmd); }
++};
++$('applyBtn').onclick = applyFields;
++$('snapBtn').onclick = snapSelection;
++$('moveBtn').onclick = () => setGizmoMode(gizmoMode === 'translate' ? null : 'translate');
++$('rotateBtn').onclick = () => setGizmoMode(gizmoMode === 'rotate' ? null : 'rotate');
++$('deleteBtn').onclick = removeSelection;
++$('restoreBtn').onclick = () => selected && setRemoved(selected.data, false, true);
++$('respBtn').onclick = applyRespawn;
++$('scaleBtn').onclick = () => applyScale();
++$('scaleDown').onclick = () => stepScale(-1);
++$('scaleUp').onclick = () => stepScale(1);
++$('scaleReset').onclick = () => applyScale(1);
++$('saveBtn').onclick = save;
++$('tNpc').onclick = () => setPlaceType('npc');
++$('tDoodad').onclick = () => setPlaceType('doodad');
++$('search').oninput = runSearch;
++$('undoBtn').onclick = undo;
++$('redoBtn').onclick = redo;
++for (const id of ['fEnemy', 'fGuard', 'fFriendly', 'fDoodad', 'fRemoved', 'fModels']) $(id).onchange = rebuildSpawns;
++$('fPlayer').onchange = () => playerMeshes.children.forEach(m => m.visible = $('fPlayer').checked);
++$('fWater').onchange = () => water.visible = $('fWater').checked;
++$('fBorders').onchange = () => { showBorders = $('fBorders').checked; rebuildTerrainColors(); };
++$('radius').oninput = () => { $('radiusVal').textContent = `${$('radius').value} m`; };
++$('radius').onchange = () => updateSpawns(true);
++window.addEventListener('beforeunload', e => { if (unsaved) { e.preventDefault(); e.returnValue = ''; } });
++
++function toast(text, isError) {
++  const t = $('toast'); t.textContent = text; t.className = isError ? 'error' : ''; t.style.display = 'block';
++  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.style.display = 'none', isError ? 5000 : 2500);
++}
++function escapeHtml(s) { return s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
++
++// ---------- Player name tags ----------
++const tags = $('tags');
++function updateTags() {
++  tags.innerHTML = '';
++  if (!$('fPlayer').checked) return;
++  const rect = renderer.domElement.getBoundingClientRect();
++  for (const m of playerMeshes.children) {
++    const p = m.position.clone().add(new THREE.Vector3(0, 2.8, 0)).project(camera);
++    if (p.z > 1 || Math.abs(p.x) > 1 || Math.abs(p.y) > 1) continue;
++    if (m.position.distanceTo(camera.position) > 600) continue;
++    const el = document.createElement('div');
++    el.className = 'nametag';
++    el.textContent = m.userData.player.name;
++    el.style.left = (rect.left + (p.x + 1) / 2 * rect.width) + 'px';
++    el.style.top = (rect.top + (1 - p.y) / 2 * rect.height) + 'px';
++    tags.appendChild(el);
++  }
++}
++
++// ---------- Main loop ----------
++let last = performance.now(), frames = 0, fpsAt = last, terrainAt = 0;
++function frame(now) {
++  const dt = Math.min(0.1, (now - last) / 1000); last = now;
++  camera.rotation.set(pitch, yaw, 0);
++  const fwd = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
++  const right = new THREE.Vector3(1, 0, 0).applyEuler(new THREE.Euler(0, yaw, 0));
++  const move = new THREE.Vector3();
++  if (!typing() && !(keys.has('ControlLeft') || keys.has('ControlRight'))) {
++    if (keys.has('KeyW')) move.add(fwd);
++    if (keys.has('KeyS')) move.sub(fwd);
++    if (keys.has('KeyD')) move.add(right);
++    if (keys.has('KeyA')) move.sub(right);
++    if (keys.has('KeyE') || keys.has('Space')) move.y += 1;
++    if (keys.has('KeyQ')) move.y -= 1;
++  }
++  if (move.lengthSq() > 0) {
++    move.normalize().multiplyScalar(speed * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 4 : 1) * dt);
++    camera.position.add(move);
++  }
++  water.position.set(camera.position.x, info?.oceanLevel ?? 100, camera.position.z);
++  if (now - terrainAt > 400) { terrainAt = now; updateTerrain(); updateSpawns(false); }
++  renderer.render(scene, camera);
++  updateTags();
++
++  frames++;
++  if (now - fpsAt > 500) {
++    $('sFps').textContent = Math.round(frames * 1000 / (now - fpsAt)); frames = 0; fpsAt = now;
++    const gx = camera.position.x, gy = -camera.position.z, gz = camera.position.y;
++    $('sCam').textContent = `${gx.toFixed(0)}, ${gy.toFixed(0)}, ${gz.toFixed(0)}`;
++    const zk = zoneAt(gx, gy);
++    $('sZone').textContent = zk ? (zoneNames[zk] || `#${zk}`) : 'none';
++    $('sSpeed').textContent = `${Math.round(speed)} m/s`;
++    $('sLoad').textContent = loadingCells ? `loading terrain…` : '';
++  }
++  requestAnimationFrame(frame);
++}
++
++// ---------- Start ----------
++async function start() {
++  info = await (await fetch('/api/info')).json();
++  zoneW = info.cellX * info.cellSize / info.regionSize;
++  zoneH = info.cellY * info.cellSize / info.regionSize;
++  const [gridBuf, names] = await Promise.all([fetch('/api/zonegrid').then(r => r.arrayBuffer()), fetch('/api/zonenames').then(r => r.json())]);
++  zoneGrid = new Uint16Array(gridBuf);
++  zoneNames = names;
++  await updatePlayers();
++  await refreshStatus();
++  const startAt = players.find(p => p.isGm) || players[0];
++  if (startAt) flyTo(startAt.x, startAt.y, startAt.z);
++  else { camera.position.copy(toThree(14800, 13600, 400)); }
++  setInterval(updatePlayers, 3000);
++  requestAnimationFrame(frame);
++}
++start().catch(e => toast(`Could not reach the server: ${e}`, true));
++</script>
++</body>
++</html>
